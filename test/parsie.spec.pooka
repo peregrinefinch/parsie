@@ -190,3 +190,29 @@ test "fieldless AST alternatives put inheritance before the class body" {
   let assert Some(ast) = parsie.generate(spec).ast
   assert string.contains(ast, "class Empty is ValueNode {}")
 }
+
+test "a building parser imports its tokens module, and generated files carry no licence" {
+  let source = "module = \"calc/parser\"\ntokens = \"calc/scanner/token\"\nstart = \"number\"\ntoken_type = \"token.Token\"\nresult_type = \"Int\"\n[rules]\nnumber = \"Int\"\n[returns]\nnumber = \"Int\"\n[build]\nnumber = \"42\""
+  let assert Ok(grammar) = parsie.read(source)
+  let generated = parsie.generate(grammar)
+  assert string.contains(generated.parser, "\nimport calc/scanner/token\n")
+  assert !string.contains(generated.parser, "SPDX")
+}
+
+test "a recogniser takes an empty alternative when nothing else starts" {
+  let assert Ok(grammar) = parsie.read(
+    _config(
+      "number = \"Int initializer\"\ninitializer = \"Equal Int | empty\"\nempty = \"\""
+    )
+  )
+  let generated = parsie.generate(grammar)
+  assert !string.contains(generated.parser, "       -> {")
+  assert string.contains(
+    generated.parser,
+    "      _ -> {\n        let state = _rule_empty(state, kind, span)?"
+  )
+  assert string.contains(
+    generated.parser,
+    "    [] -> {\n      let state = _rule_empty(state, kind, span)?"
+  )
+}

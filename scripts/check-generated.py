@@ -7,7 +7,8 @@ import tempfile
 from pathlib import Path
 
 parsie = Path(__file__).resolve().parents[1]
-lexie = Path(sys.argv[1]).resolve()
+# Lexie comes from Hex unless a checkout is given.
+lexie = f'{{ path = "{Path(sys.argv[1]).resolve()}" }}' if len(sys.argv) > 1 else '">= 1.3.0 and < 2.0.0"'
 with tempfile.TemporaryDirectory(prefix="parsie-integration-") as directory:
     root = Path(directory)
 
@@ -29,7 +30,7 @@ pooka_stdlib = ">= 0.4.1 and < 1.0.0"
 
 [dev-dependencies]
 parsie = {{ path = "{parsie}" }}
-lexie = {{ path = "{lexie}" }}
+lexie = {lexie}
 ''')
     write(".lexie/lexie.toml", '''
 location-info = true
