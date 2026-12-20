@@ -31,10 +31,7 @@ _command(args: List(String)) -> Result(String, String) {
   match commands {
     ["help"] | ["-h"] | ["--help"] -> Ok(_usage())
     ["init"] -> _init(config)
-    [] | ["check"] | ["generate"] | [
-      "generate",
-      "--check"
-    ] | ["clean"] -> {
+    [] | ["check"] | ["generate"] | ["generate", "--check"] | ["clean"] -> {
       let source = _file(file.read(config))?
       let grammar = parsie.read_with_lexer(source, _lexie_module())?
       let generated = parsie.generate(grammar)

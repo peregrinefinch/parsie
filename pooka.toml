@@ -1,6 +1,6 @@
 name = "parsie"
 version = "1.0.0"
-description = "Generate Pooka parsers, syntax trees and grammar specifications from TOML"
+description = "Generate Pooka parsers and syntax trees from TOML"
 authors = ["Peregrine Finch"]
 licences = ["Apache-2.0"]
 repository = { type = "github", user = "peregrinefinch", repo = "parsie" }
