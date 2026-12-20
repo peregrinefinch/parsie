@@ -62,22 +62,22 @@ number = "IntLiteral (Plus | Minus) IntLiteral | Word" # A sum such as 42+2, or 
         result = run("run", *command, check=False)
         assert result.returncode == 0, result.stdout + result.stderr
     write("alternate/parsie.toml", (root / ".parsie/parsie.toml").read_text())
-    result = run("run", "-m", "parsie", "--config", "alternate/parsie.toml", "check", "--verbose", check=False)
-    assert result.returncode == 0 and "Grammar specification" in result.stdout, result.stdout + result.stderr
+    result = run("run", "-m", "parsie", "--config", "alternate/parsie.toml", "check", check=False)
+    assert result.returncode == 0 and "Checked alternate/parsie.toml" in result.stdout, result.stdout + result.stderr
+    parser = root / "src/sample/parser.pooka"
     result = run("run", "-m", "parsie", "clean", check=False)
-    assert result.returncode == 0 and not (root / "spec.md").exists(), result.stdout + result.stderr
-    assert not (root / "src/sample/parser.pooka").exists()
+    assert result.returncode == 0 and not parser.exists(), result.stdout + result.stderr
+    assert not (root / "spec.md").exists()
     assert run("run", "-m", "parsie", check=False).returncode == 0
-    spec = root / "spec.md"
-    original = spec.read_text()
-    assert "A sum such as 42+2, or one word." in original
-    assert "`number = IntLiteral (Plus | Minus) IntLiteral | Word`" in original
-    spec.write_text(original + "\n")
+    assert not (root / "spec.md").exists()
+    original = parser.read_text()
+    parser.write_text(original + "\n")
     assert run("run", "-m", "parsie", "generate", "--check", check=False).returncode == 1
-    spec.write_text("Handwritten specification\n")
+    parser.write_text("// A hand-written parser.\n")
     assert run("run", "-m", "parsie", "generate", check=False).returncode == 1
     assert run("run", "-m", "parsie", "clean", check=False).returncode == 1
-    assert spec.read_text() == "Handwritten specification\n"
+    assert parser.read_text() == "// A hand-written parser.\n"
+    parser.write_text(original)
     write("test/adapters.spec.pooka", '''
 module adapters_test
 
@@ -139,7 +139,6 @@ test "Lexie lexemes retain their original payload and byte spans" {
     assert result.returncode == 0, result.stdout + result.stderr
     print(result.stdout)
 
-    spec.write_text(original)
     write(".parsie/parsie.toml", '''[rules]
 input = "first:IntLiteral rest:value* -> Input | LeftSquare values:IntLiteral%Comma RightSquare -> ListInput"
 value = ["Plus number:IntLiteral -> Add", "Minus number:IntLiteral -> Subtract"]

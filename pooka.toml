@@ -1,9 +1,19 @@
 name = "parsie"
-version = "0.1.0"
-description = "Generate Pooka recursive-descent parsers from TOML"
+version = "1.0.0"
+description = "Generate Pooka parsers, syntax trees and grammar specifications from TOML"
 authors = ["Peregrine Finch"]
 licences = ["Apache-2.0"]
+repository = { type = "github", user = "peregrinefinch", repo = "parsie" }
+links = [
+  { title = "Issues", href = "https://github.com/peregrinefinch/parsie/issues" },
+  { title = "Compiler", href = "https://github.com/pooka-lang/pooka" },
+]
 
 [dependencies]
 tome = ">= 1.0.0 and < 2.0.0"
 pooka_stdlib = ">= 0.4.1 and < 1.0.0"
+
+[[documentation.pages]]
+title = "Writing a parser"
+path = "guide.html"
+source = "docs/guide.md"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 //// Translate capture rules into typed branches for the parser generator.
 module simple
 

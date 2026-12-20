@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//// Turn a checked grammar into parser source and its companion specification.
+//// Turn a checked grammar into parser source.
 module parsie
 
 import parsie/ast_schema
@@ -33,7 +33,6 @@ class Grammar(
 class Rule(
   name: String,
   alternatives: List(List(String)),
-  note: Option(String),
   body: Option(String),
   actions: List(String)
 )
@@ -53,9 +52,9 @@ class _RuleCursor(
   helpers: List(Rule)
 )
 
-class Generated(parser: String, specification: String, ast: Option(String))
+class Generated(parser: String, ast: Option(String))
 
-class Analysis(
+class _Analysis(
   firsts: dict.Dict(String, List(String)),
   nullable: dict.Dict(String, Bool)
 )
@@ -202,7 +201,7 @@ _typed_display(rule: Rule, entries: List(#(String, Toml))) -> Rule {
     }
     None -> rule.body
   }
-  Rule(rule.name, rule.alternatives, rule.note, body, rule.actions)
+  Rule(rule.name, rule.alternatives, body, rule.actions)
 }
 
 _typed_rules(
@@ -296,7 +295,7 @@ _typed_rules(
       })
       let helpers = list.map(helpers, fn(item) {
         let rule = item.0
-        Rule(rule.name, rule.branches, None, None, rule.actions)
+        Rule(rule.name, rule.branches, None, rule.actions)
       })
       Ok(#(
         list.map(lowered, fn(rule) { #(rule.0, TString(rule.1)) }),
@@ -375,7 +374,6 @@ _read_simple(
         Rule(
           rule.name,
           rule.branches,
-          _note(source, rule.name),
           body,
           rule.actions
         )
@@ -441,7 +439,6 @@ _read_rules(
               Rule(
                 name,
                 group.branches,
-                _note(source, name),
                 Some(body),
                 chosen
               ),
@@ -491,14 +488,14 @@ _validate_symbols(rules: List(Rule)) -> Result(Nil, String) {
   })
 }
 
-_analyse(rules: List(Rule)) -> Result(Analysis, String) {
+_analyse(rules: List(Rule)) -> Result(_Analysis, String) {
   let nullable = _nullable_fixed(rules, dict.empty())
   let firsts = _first_fixed(rules, nullable, _seed_firsts(rules))
   list.fold(rules, Ok(Nil), fn(status, rule) {
     status?
     _check_rule_head(rule, rules, nullable, [rule.name], [])
   })?
-  Ok(Analysis(firsts, nullable))
+  Ok(_Analysis(firsts, nullable))
 }
 
 _nullable_fixed(rules: List(Rule), known: dict.Dict(String, Bool)) -> dict.Dict(
@@ -653,7 +650,7 @@ _check_branch_head(
   }
 }
 
-_validate_empty_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
+_validate_empty_alternatives(rules: List(Rule), analysis: _Analysis) -> Result(
   Nil,
   String
 ) {
@@ -676,7 +673,7 @@ _validate_empty_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
 
 // A conflicting first token can be resolved by inspecting one more token
 // when each branch starts with that explicit token and has a nonempty tail.
-_lookahead_kinds(rule: Rule, analysis: Analysis) -> List(String) {
+_lookahead_kinds(rule: Rule, analysis: _Analysis) -> List(String) {
   let starts = list.flat_map(rule.alternatives, fn(branch) {
     _branch_kinds(branch, analysis)
   })
@@ -685,11 +682,11 @@ _lookahead_kinds(rule: Rule, analysis: Analysis) -> List(String) {
   })
 }
 
-_branch_kinds(branch: List(String), analysis: Analysis) -> List(String) {
+_branch_kinds(branch: List(String), analysis: _Analysis) -> List(String) {
   _firsts_of_branch(branch, analysis.nullable, analysis.firsts)
 }
 
-_branch_keys(branch: List(String), lookahead: List(String), analysis: Analysis) -> List(
+_branch_keys(branch: List(String), lookahead: List(String), analysis: _Analysis) -> List(
   String
 ) {
   let kinds = _branch_kinds(branch, analysis)
@@ -710,7 +707,7 @@ _branch_keys(branch: List(String), lookahead: List(String), analysis: Analysis) 
   }
 }
 
-_validate_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
+_validate_alternatives(rules: List(Rule), analysis: _Analysis) -> Result(
   Nil,
   String
 ) {
@@ -736,7 +733,7 @@ _validate_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
 _dispatch(
   rule: Rule,
   lookahead: List(String),
-  analysis: Analysis,
+  analysis: _Analysis,
   tokens: String
 ) -> String {
   match lookahead {
@@ -765,7 +762,7 @@ _dispatch(
 _lookahead_fallbacks(
   rule: Rule,
   lookahead: List(String),
-  analysis: Analysis,
+  analysis: _Analysis,
   tokens: String
 ) -> List(String) {
   list.map(lookahead, fn(head) {
@@ -827,7 +824,7 @@ _group(parts: List(String), cursor: _RuleCursor, nested: Bool) -> Result(
         _RuleCursor(cursor.owner, cursor.next + 1, [], [], []),
         True
       )?
-      let helper = Rule(helper_name, inner.branches, None, None, [])
+      let helper = Rule(helper_name, inner.branches, None, [])
       let helpers = list.concat(cursor.helpers, [helper, ..inner.helpers])
       _group(
         inner.remaining,
@@ -1065,29 +1062,6 @@ _name(value: String, upper: Bool) -> Bool {
   }
 }
 
-_note(source: String, rule: String) -> Option(String) {
-  let lines = string.split(source, "\n")
-  let state = list.fold(lines, #(False, None), fn(state, line) {
-    let #(in_rules, note) = state
-    let trimmed = string.trim(line)
-    match string.starts_with(trimmed, "[") {
-      True -> #(trimmed == "[rules]", note)
-      False -> match #(in_rules, string.split_once(line, "=")) {
-        #(True, Some(#(key, body))) ->
-        match string.trim(key) == rule {
-          True -> match string.split_once(body, "#") {
-            Some(#(_, comment)) -> #(True, Some(string.trim(comment)))
-            None -> state
-          }
-          False -> state
-        }
-        _ -> state
-      }
-    }
-  })
-  state.1
-}
-
 /// Generate self-contained source. Clients supply token kind and span readers.
 ///
 /// A grammar with a `[build]` table emits a value-producing parser. Without
@@ -1100,7 +1074,7 @@ generate(grammar: Grammar) -> Generated {
   }
 }
 
-_generate_building(grammar: Grammar, analysis: Analysis) -> Generated {
+_generate_building(grammar: Grammar, analysis: _Analysis) -> Generated {
   let assert Some(header) = list.last(string.split(grammar.module_name, "/"))
   let imports = list.map(grammar.imports, fn(path) { "import " + path })
   let import_lines = match imports == [] {
@@ -1213,37 +1187,13 @@ _generate_building(grammar: Grammar, analysis: Analysis) -> Generated {
     ),
     "\n"
   )
-  let mode = "\n- Result: constructed values"
-  let specification = "<!-- Generated by Parsie. -->\n\n# Grammar specification\n\n"
-    + "- Parser module: `" + grammar.module_name + "`\n"
-    + "- Token module: `" + grammar.tokens + "`\n"
-    + "- Entry rule: `" + grammar.start + "`\n"
-    + "- Input policy: consume the entire input"
-    + mode
-    + "\n\n## Rules\n\n"
-    + string.join(
-    list.filter_map(grammar.rules, fn(rule) {
-      match rule.body {
-        None -> None
-        Some(body) -> {
-          let note = match rule.note {
-            Some(comment) -> "\n\n  " + comment
-            None -> ""
-          }
-          Some("- `" + rule.name + " = " + body + "`" + note)
-        }
-      }
-    }),
-    "\n"
-  )
-    + "\n"
-  Generated(parser, specification, option.map(grammar.ast, ast_schema.render))
+  Generated(parser, option.map(grammar.ast, ast_schema.render))
 }
 
 _epsilon_rule_used(
   name: String,
   rules: List(Rule),
-  analysis: Analysis
+  analysis: _Analysis
 ) -> Bool {
   list.any(rules, fn(rule) {
     list.any(rule.alternatives, fn(branch) {
@@ -1253,7 +1203,7 @@ _epsilon_rule_used(
   })
 }
 
-_emit_value_rule(rule: Rule, grammar: Grammar, analysis: Analysis) -> String {
+_emit_value_rule(rule: Rule, grammar: Grammar, analysis: _Analysis) -> String {
   let token = grammar.token_type
   let tokens_type = "List(" + token + ")"
   let kind_type = "fn(" + token + ") -> String"
@@ -1408,7 +1358,7 @@ _nullable_steps(simple: Bool, branch: List(String), action: String) -> List(
 
 _nullable_action(
   branches: List(#(List(String), String, String)),
-  analysis: Analysis
+  analysis: _Analysis
 ) -> Option(#(List(String), String, String)) {
   list.find(branches, fn(item) {
     _map_nullable_branch(item.0, analysis.nullable)
@@ -1419,7 +1369,7 @@ _emit_branch(
   branch: List(String),
   action: String,
   rendered: String,
-  analysis: Analysis,
+  analysis: _Analysis,
   lookahead: List(String)
 ) -> String {
   let firsts = _branch_keys(branch, lookahead, analysis)
@@ -1566,36 +1516,14 @@ _generate_tokens(grammar: Grammar) -> Generated {
     ],
     "\n"
   )
-  let specification = "<!-- Generated by Parsie. -->\n\n# Grammar specification\n\n"
-    + "- Parser module: `" + grammar.module_name + "`\n"
-    + "- Token module: `" + grammar.tokens + "`\n"
-    + "- Entry rule: `" + grammar.start + "`\n"
-    + "- Input policy: consume the entire input\n\n"
-    + "## Rules\n\n"
-    + string.join(
-    list.filter_map(grammar.rules, fn(rule) {
-      match rule.body {
-        None -> None
-        Some(body) -> {
-          let note = match rule.note {
-            Some(comment) -> "\n\n  " + comment
-            None -> ""
-          }
-          Some("- `" + rule.name + " = " + body + "`" + note)
-        }
-      }
-    }),
-    "\n"
-  )
-    + "\n"
-  Generated(parser, specification, option.map(grammar.ast, ast_schema.render))
+  Generated(parser, option.map(grammar.ast, ast_schema.render))
 }
 
 _arguments() -> String {
   "state: #(List(a), List(a)), kind: fn(a) -> String, span: fn(a) -> Option(#(Int, Int)))"
 }
 
-_emit_rule(rule: Rule, analysis: Analysis) -> String {
+_emit_rule(rule: Rule, analysis: _Analysis) -> String {
   let lookahead = _lookahead_kinds(rule, analysis)
   let starts = _firsts_of_branches(
     rule.alternatives,

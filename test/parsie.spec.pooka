@@ -5,7 +5,7 @@ import parsie
 import pooka/string
 import pooka/list
 
-test "one token rule keeps its inline specification note" {
+test "one token rule generates a parser, and a trailing comment is allowed" {
   let config = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"number\"\n[rules]\nnumber = \"IntLiteral\" # One whole number."
   let assert Ok(grammar) = parsie.read(config)
   let generated = parsie.generate(grammar)
@@ -13,7 +13,6 @@ test "one token rule keeps its inline specification note" {
     [["IntLiteral"]]
   ]
   assert string.contains(generated.parser, "module parser\n")
-  assert string.contains(generated.specification, "One whole number.")
 }
 
 test "alternatives with the same starting token are rejected" {
@@ -38,27 +37,22 @@ test "left recursion is rejected even through another rule" {
   assert string.contains(message, "number -> atom -> number")
 }
 
-test "the specification keeps rule declarations and their notes" {
-  let source = _config(
-    "number = \"Int pair\" # One number followed by a pair.\npair = \"Comma Int\" # A comma and another integer."
-  )
+test "a rule can refer to another rule after a token" {
+  let source = _config("number = \"Int pair\"\npair = \"Comma Int\"")
   let assert Ok(grammar) = parsie.read(source)
-  let specification = parsie.generate(grammar).specification
-  assert string.contains(specification, "number = Int pair")
-  assert string.contains(specification, "pair = Comma Int")
-  assert string.contains(specification, "A comma and another integer.")
+  assert list.map(grammar.rules, fn(rule) { rule.name }) == ["number", "pair"]
+  let generated = parsie.generate(grammar)
+  assert string.contains(generated.parser, "_rule_pair(")
 }
 
-test "nested groups preserve source syntax in the specification" {
+test "nested groups become helper rules" {
   let assert Ok(grammar) = parsie.read(
     _config("number = \"Int ((Plus | Minus) Int)\"")
   )
+  assert list.length(grammar.rules) > 1
   let generated = parsie.generate(grammar)
-  assert string.contains(
-    generated.specification,
-    "number = Int ((Plus | Minus) Int)"
-  )
-  assert !string.contains(generated.specification, "_group_")
+  assert string.contains(generated.parser, "\"Plus\"")
+  assert string.contains(generated.parser, "\"Minus\"")
 }
 
 test "unclosed groups and ambiguous alternatives inside groups are rejected" {
@@ -79,7 +73,6 @@ test "build actions generate a value-producing parser" {
   assert string.contains(generated.parser, "-> Result(Int, ParseError)")
   assert string.contains(generated.parser, "let built = 42")
   assert string.contains(generated.parser, "      _ -> {")
-  assert string.contains(generated.specification, "Result: constructed values")
 }
 
 test "build actions must match their alternatives" {
@@ -189,7 +182,6 @@ test "typed rules infer paths and compile shared list captures with custom token
     generated.parser,
     "_rule_parsie_separated_number_by_Comma_zero"
   )
-  assert !string.contains(generated.specification, "parsie_separated")
 }
 
 test "fieldless AST alternatives put inheritance before the class body" {
