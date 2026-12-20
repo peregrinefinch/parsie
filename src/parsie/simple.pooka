@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//// Translate capture rules into typed branches for the parser generator.
+//// The rules that build a tree: captures such as `value:IntLiteral`,
+//// quantifiers and `-> Node` results, turned into the plain rules and
+//// actions the parser generator works with. `parsie.read` uses this module;
+//// you won't usually need it yourself.
 module simple
 
 import parsie/ast_schema.{Node, Schema}
@@ -10,24 +13,34 @@ import pooka/list
 import pooka/string
 import tome.{Toml, TArray, TString}
 
+/// A rule written with captures, and its alternatives.
 class Rule(name: String, branches: List(Branch))
 
+/// One alternative: its symbols, the captures among them, and what it makes,
+/// a node name or the name of a capture to return.
 class Branch(symbols: List(String), captures: List(Capture), target: String)
 
+/// A captured symbol: the field it fills, the symbol it reads, and where it
+/// sits in the alternative.
 class Capture(name: String, symbol: String, index: Int)
 
+/// Rules ready for the generator: plain rules with their actions, each
+/// rule's type, and the syntax tree they build.
 class Lowered(
   rules: List(LoweredRule),
   types: dict.Dict(String, String),
   ast: Schema
 )
 
+/// A plain rule with the action each alternative builds its value with.
 class LoweredRule(
   name: String,
   branches: List(List(String)),
   actions: List(String)
 )
 
+/// Whether a grammar uses rules that build a tree: an alternatives array or
+/// a `->` result, without `[build]`, `[returns]` or `[ast]` tables.
 enabled(config: Toml, entries: List(#(String, Toml))) -> Bool {
   match #(
     tome.get(config, "build"),
@@ -45,6 +58,8 @@ enabled(config: Toml, entries: List(#(String, Toml))) -> Bool {
   }
 }
 
+/// Turn rules that build a tree into plain rules, and work out the syntax
+/// tree's classes, which go in `ast_module`.
 lower(entries: List(#(String, Toml)), ast_module: String) -> Result(
   Lowered,
   String

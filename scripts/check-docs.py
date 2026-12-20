@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run every grammar and program in the README and the guide."""
+"""Run every grammar and program in the README, the guide and the module docs."""
 # SPDX-License-Identifier: Apache-2.0
 import re
 import subprocess
@@ -89,4 +89,9 @@ poke = ">= 1.1.0 and < 2.0.0"
     write("src/main.pooka", guide_pooka[1])
     assert "Ok(42)" in run("run", "-m", "main"), "build example"
 
-print("Every grammar and program in the README and the guide works.")
+    # The module documentation's example writes a syntax tree.
+    module_doc = re.search(r"^//// ```pooka\n(.*?)^//// ```$", (parsie / "src/parsie.pooka").read_text(), re.S | re.M)
+    write("src/main.pooka", re.sub(r"^////( |$)", "", module_doc.group(1), flags=re.M))
+    assert "class Sum(" in run("run", "-m", "main"), "module example"
+
+print("Every grammar and program in the README, the guide and the module docs works.")

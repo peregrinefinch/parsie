@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+//// The `[ast]` table: the node classes a grammar declares for its syntax
+//// tree, read from TOML and written as a Pooka module. `parsie.read` uses
+//// this module; you won't usually need it yourself.
 module ast_schema
 
 import pooka/list
 import pooka/string
 import tome.{Toml, TArray, TString, TTable}
 
+/// A syntax tree module and the node classes in it.
 class Schema(module_name: String, nodes: List(Node))
 
+/// A node class: its name, its fields in order, such as `value: Int`, and the
+/// class it extends, if any.
 class Node(name: String, fields: List(String), parent: Option(String))
 
+/// Read the `[ast]` table, if there is one. The tree goes in an `ast` module
+/// beside `parser_module`.
 read(config: Toml, parser_module: String) -> Result(Option(Schema), String) {
   match tome.get(config, "ast") {
     None -> Ok(None)
@@ -86,6 +94,7 @@ _field(value: Toml) -> Result(String, String) {
   }
 }
 
+/// Whether `name` can name a class (`upper`) or a rule or field (not `upper`).
 identifier(name: String, upper: Bool) -> Bool {
   match string.to_list(name) {
     [first, ..rest] -> {
@@ -104,6 +113,7 @@ identifier(name: String, upper: Bool) -> Bool {
   }
 }
 
+/// Write the syntax tree module as Pooka source.
 render(schema: Schema) -> String {
   let nodes = list.map(schema.nodes, fn(node) {
     let parent = match node.parent {

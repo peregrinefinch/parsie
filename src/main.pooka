@@ -1,4 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
+//// The parsie command: the part that touches files, so the rest does not have to.
+////
+//// Add parsie as a development dependency and run it through `pooka`:
+////
+//// ```sh
+//// pooka add parsie --dev
+//// pooka run -m parsie init
+//// pooka run -m parsie
+//// ```
+////
+//// `init` writes a starter grammar to `.parsie/parsie.toml` and ignores it in
+//// Git. `check` reads the grammar without writing, `generate --check` fails
+//// when a generated file is out of date, and `clean` removes what Parsie
+//// wrote. Parsie never overwrites or removes a file it didn't generate.
 module main
 
 import parsie
@@ -11,6 +25,7 @@ import pooka/path
 import pooka/process
 import pooka/string
 
+/// Run the command named on the command line.
 main() {
   match _command(env.args()) {
     Ok(message) -> io.println(message)

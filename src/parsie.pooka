@@ -1,6 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//// Turn a checked grammar into parser source.
+//// Teach a computer the shape of your language, one rule at a time.
+////
+//// Parsie turns a grammar, written in TOML, into a plain Pooka parser and,
+//// when the rules make nodes, the syntax tree they build. The generated code
+//// needs only the standard library and the tokens it reads, so parsie is
+//// only ever a development dependency.
+////
+//// Most of the time you will not call this module yourself. Add parsie to a
+//// project and run it with `pooka run -m parsie`; the guide shows how. The
+//// functions here are for tools that want the source without the disk:
+//// `read` checks a grammar, and `generate` writes the modules as text.
+////
+//// ```pooka
+//// module main
+////
+//// import parsie
+//// import pooka/io
+////
+//// main() {
+////   let assert Ok(grammar) =
+////     parsie.read("[rules]\nsum = \"first:IntLiteral rest:term* -> Sum\"\nterm = [\"Plus value:IntLiteral -> Add\"]\n")
+////   let generated = parsie.generate(grammar)
+////   let assert Some(tree) = generated.ast
+////   io.println(tree)
+//// }
+//// ```
 module parsie
 
 import parsie/ast_schema
@@ -12,6 +37,12 @@ import pooka/list
 import pooka/option
 import pooka/string
 
+/// A grammar Parsie has read and checked, ready for `generate`.
+///
+/// `module_name` and `output` say where the parser goes, and `tokens` names the
+/// module its tokens come from. `start` is the rule parsing begins with.
+/// `building` is true when the rules make values rather than only recognise
+/// their input, and `ast` describes the syntax tree when Parsie writes one.
 class Grammar(
   module_name: String,
   output: String,
@@ -30,6 +61,9 @@ class Grammar(
   typed: Bool
 )
 
+/// One rule of a grammar: its alternatives, each a list of token kinds and
+/// rule names, and the action each alternative builds its value with. `body`
+/// keeps the rule as it was written.
 class Rule(
   name: String,
   alternatives: List(List(String)),
@@ -52,6 +86,8 @@ class _RuleCursor(
   helpers: List(Rule)
 )
 
+/// The generated source: the parser module, and the syntax tree module when
+/// the grammar describes one.
 class Generated(parser: String, ast: Option(String))
 
 class _Analysis(
@@ -59,12 +95,17 @@ class _Analysis(
   nullable: dict.Dict(String, Bool)
 )
 
-/// Read named rules and validate their lookahead before generating source.
+/// Read a grammar from TOML and check it, or say what is wrong with it.
+///
+/// Parsie checks everything it can before any code exists: unknown rules, left
+/// recursion, and alternatives the parser could not tell apart.
 read(source: String) -> Result(Grammar, String) {
   read_with_lexer(source, None)
 }
 
-/// Supply the Lexie module discovered by the CLI.
+/// Read a grammar, using `discovered` as the Lexie module when the grammar
+/// doesn't name one. The command passes the module from `.lexie/lexie.toml`,
+/// so `parse_source` lexes with the project's own lexer.
 read_with_lexer(source: String, discovered: Option(String)) -> Result(
   Grammar,
   String
@@ -1067,10 +1108,8 @@ _name(value: String, upper: Bool) -> Bool {
   }
 }
 
-/// Generate self-contained source. Clients supply token kind and span readers.
-///
-/// A grammar with a `[build]` table emits a value-producing parser. Without
-/// one, it emits the original token-stream recogniser.
+/// Write the parser, and its syntax tree when the grammar describes one, as
+/// Pooka source. The parser needs nothing from Parsie at run time.
 generate(grammar: Grammar) -> Generated {
   let assert Ok(analysis) = _analyse(grammar.rules)
   match grammar.building {
