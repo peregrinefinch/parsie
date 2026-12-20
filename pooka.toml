@@ -1,0 +1,9 @@
+name = "parsie"
+version = "0.1.0"
+description = "Generate Pooka recursive-descent parsers from TOML"
+authors = ["Peregrine Finch"]
+licences = ["Apache-2.0"]
+
+[dependencies]
+tome = ">= 1.0.0 and < 2.0.0"
+pooka_stdlib = ">= 0.4.1 and < 1.0.0"

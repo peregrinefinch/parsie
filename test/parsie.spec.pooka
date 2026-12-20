@@ -1,0 +1,200 @@
+// SPDX-License-Identifier: Apache-2.0
+module parsie_test
+
+import parsie
+import pooka/string
+import pooka/list
+
+test "one token rule keeps its inline specification note" {
+  let config = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"number\"\n[rules]\nnumber = \"IntLiteral\" # One whole number."
+  let assert Ok(grammar) = parsie.read(config)
+  let generated = parsie.generate(grammar)
+  assert list.map(grammar.rules, fn(rule) { rule.alternatives }) == [
+    [["IntLiteral"]]
+  ]
+  assert string.contains(generated.parser, "module parser\n")
+  assert string.contains(generated.specification, "One whole number.")
+}
+
+test "alternatives with the same starting token are rejected" {
+  let config = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"number\"\n[rules]\nnumber = \"IntLiteral | IntLiteral Plus\""
+  let assert Error(message) = parsie.read(config)
+  assert string.contains(message, "different token kinds")
+}
+
+_config(rules: String) -> String {
+  "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"number\"\n[rules]\n"
+    + rules
+}
+
+test "a reference to an unknown rule after a token is rejected" {
+  let assert Error(message) = parsie.read(_config("number = \"Int missing\""))
+  assert message == "Unknown rule: missing."
+}
+
+test "left recursion is rejected even through another rule" {
+  let grammar = _config("number = \"atom\"\natom = \"number | Int\"")
+  let assert Error(message) = parsie.read(grammar)
+  assert string.contains(message, "number -> atom -> number")
+}
+
+test "the specification keeps rule declarations and their notes" {
+  let source = _config(
+    "number = \"Int pair\" # One number followed by a pair.\npair = \"Comma Int\" # A comma and another integer."
+  )
+  let assert Ok(grammar) = parsie.read(source)
+  let specification = parsie.generate(grammar).specification
+  assert string.contains(specification, "number = Int pair")
+  assert string.contains(specification, "pair = Comma Int")
+  assert string.contains(specification, "A comma and another integer.")
+}
+
+test "nested groups preserve source syntax in the specification" {
+  let assert Ok(grammar) = parsie.read(
+    _config("number = \"Int ((Plus | Minus) Int)\"")
+  )
+  let generated = parsie.generate(grammar)
+  assert string.contains(
+    generated.specification,
+    "number = Int ((Plus | Minus) Int)"
+  )
+  assert !string.contains(generated.specification, "_group_")
+}
+
+test "unclosed groups and ambiguous alternatives inside groups are rejected" {
+  let assert Error(unclosed) = parsie.read(
+    _config("number = \"Int (Plus Minus\"")
+  )
+  assert string.contains(unclosed, "Unclosed group")
+  let assert Error(ambiguous) = parsie.read(
+    _config("number = \"Int (Plus | Plus Minus)\"")
+  )
+  assert string.contains(ambiguous, "different token kinds")
+}
+
+test "build actions generate a value-producing parser" {
+  let source = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"program\"\ntoken_type = \"token.Token\"\nresult_type = \"Int\"\n[rules]\nprogram = \"Int | empty\"\nempty = \"\"\n[returns]\nprogram = \"Int\"\nempty = \"List(token.Token)\"\n[build]\nprogram = [\"42\", \"0\"]"
+  let assert Ok(grammar) = parsie.read(source)
+  let generated = parsie.generate(grammar)
+  assert string.contains(generated.parser, "-> Result(Int, ParseError)")
+  assert string.contains(generated.parser, "let built = 42")
+  assert string.contains(generated.parser, "      _ -> {")
+  assert string.contains(generated.specification, "Result: constructed values")
+}
+
+test "build actions must match their alternatives" {
+  let source = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"program\"\ntoken_type = \"token.Token\"\nresult_type = \"Int\"\n[rules]\nprogram = \"Int | empty\"\nempty = \"\"\n[returns]\nprogram = \"Int\"\nempty = \"List(token.Token)\"\n[build]\nprogram = \"42\""
+  let assert Error(message) = parsie.read(source)
+  assert string.contains(message, "must match its 2 alternatives")
+}
+
+test "unused action values are bound with an underscore" {
+  let source = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"pair\"\ntoken_type = \"token.Token\"\nresult_type = \"Int\"\n[rules]\npair = \"Int Plus Int\"\n[returns]\npair = \"Int\"\n[build]\npair = \"$0\""
+  let assert Ok(grammar) = parsie.read(source)
+  let generated = parsie.generate(grammar)
+  assert string.contains(
+    generated.parser,
+    "let #(tokens, v0) = _take(\"Int\", tokens, kind, span)?"
+  )
+  assert string.contains(
+    generated.parser,
+    "let #(tokens, _v1) = _take(\"Plus\", tokens, kind, span)?"
+  )
+  assert string.contains(
+    generated.parser,
+    "let #(tokens, _v2) = _take(\"Int\", tokens, kind, span)?"
+  )
+  assert !string.contains(generated.parser, "let #(tokens, v1)")
+  assert !string.contains(generated.parser, "let #(tokens, v2)")
+}
+
+test "a shared literal prefix dispatches on a distinct second token" {
+  let assert Ok(grammar) = parsie.read(
+    _config("number = \"Word Equal Int | Word Colon Int | Int\"")
+  )
+  let output = parsie.generate(grammar).parser
+  assert string.contains(output, "\"Word Equal\"")
+  assert string.contains(output, "\"Word Colon\"")
+}
+
+test "action references preserve quoted dollar text and escaped quotes" {
+  let source = "module = \"calc/parser\"\noutput = \"src/calc/parser.pooka\"\ntokens = \"calc/scanner/token\"\nstart = \"pair\"\ntoken_type = \"token.Token\"\nresult_type = \"#(String, token.Token)\"\n[rules]\npair = \"Int Plus Int\"\n[returns]\npair = \"#(String, token.Token)\"\n[build]\npair = '#(\"literal \\\"$0\\\", still literal\", $2)'"
+  let assert Ok(grammar) = parsie.read(source)
+  let generated = parsie.generate(grammar).parser
+  assert string.contains(
+    generated,
+    "#(\"literal \\\"$0\\\", still literal\", v2)"
+  )
+  assert string.contains(generated, "let #(tokens, _v0)")
+  assert string.contains(generated, "let #(tokens, v2)")
+}
+
+test "generates a sibling AST and imports it into a value-producing parser" {
+  let config = "module = \"calc/parser/parser\"\noutput = \"src/calc/parser/parser.pooka\"\ntokens = \"calc/lexer/token\"\nstart = \"number\"\ntoken_type = \"token.Token\"\nresult_type = \"ast.Number\"\n"
+    + "[rules]\nnumber = \"Int\"\n[returns]\nnumber = \"ast.Number\"\n[build]\nnumber = \"ast.Number(42)\"\n"
+    + "[ast]\nExpr = {}\nNumber = { fields = [\"value: Int\"], extends = \"Expr\" }\n"
+  let assert Ok(grammar) = parsie.read(config)
+  let assert Some(schema) = grammar.ast
+  assert schema.module_name == "calc/parser/ast"
+  let generated = parsie.generate(grammar)
+  let assert Some(ast) = generated.ast
+  assert string.contains(generated.parser, "import calc/parser/ast")
+  assert string.contains(ast, "class Expr {}")
+  assert string.contains(ast, "class Number(\n  value: Int\n) is Expr")
+}
+
+test "rejects an AST node with an undeclared parent" {
+  let config = _config("number = \"Int\"\n")
+    + "[ast]\nNumber = { extends = \"Missing\" }\n"
+  let assert Error(message) = parsie.read(config)
+  assert string.contains(message, "extends an unknown node: Missing")
+}
+
+test "infers typed nodes, alternatives, and quantified captures from rules" {
+  let grammar = "start = \"program\"\n[rules]\nprogram = \"items:value* -> Program\"\nvalue = [\"number:IntLiteral -> Number\", \"LeftSquare label:Ident? values:value* RightSquare -> Group\"]\n"
+  let assert Ok(spec) = parsie.read_with_lexer(grammar, Some("sample/lexer"))
+  let generated = parsie.generate(spec)
+  let assert Some(ast) = generated.ast
+  assert string.contains(ast, "items: List(ValueNode)")
+  assert string.contains(ast, "label: Option(Token)")
+  assert string.contains(ast, "class Number(")
+  assert string.contains(generated.parser, "parse_source(source: String)")
+  assert string.contains(
+    generated.parser,
+    "import sample/lexer/token as lexie_token"
+  )
+}
+
+test "reports a duplicate capture at its grammar rule" {
+  let grammar = "start = \"number\"\n[rules]\nnumber = \"value:IntLiteral value:IntLiteral -> Number\"\n"
+  let assert Error(problem) = parsie.read(grammar)
+  assert string.contains(problem, "duplicate capture value in rule number")
+}
+
+test "typed rules infer paths and compile shared list captures with custom token types" {
+  let grammar = "module = \"sample/parser/parser\"\ntoken_type = \"ast.Item\"\nactions_module = \"sample/parser/actions\"\n"
+    + "[ast]\nItem = { fields = [\"kind: String\"] }\nNumber = { fields = [\"value: Item\"] }\n"
+    + "[rules]\nnumbers = { returns = \"List(ast.Number)\", branches = [\"items:number%Comma* -> items\"] }\n"
+    + "number = { returns = \"ast.Number\", branches = [\"value:IntLiteral -> Number\"] }\n"
+  let assert Ok(spec) = parsie.read(grammar)
+  assert spec.output == "src/sample/parser/parser.pooka"
+  assert spec.start == "numbers"
+  let generated = parsie.generate(spec)
+  assert string.contains(
+    generated.parser,
+    "import sample/parser/actions as actions"
+  )
+  assert string.contains(generated.parser, "ast.Number(v0)")
+  assert string.contains(
+    generated.parser,
+    "_rule_parsie_separated_number_by_Comma_zero"
+  )
+  assert !string.contains(generated.specification, "parsie_separated")
+}
+
+test "fieldless AST alternatives put inheritance before the class body" {
+  let grammar = "[rules]\nvalue = [\"LeftParen -> Empty\", \"number:IntLiteral -> Number\"]\n"
+  let assert Ok(spec) = parsie.read(grammar)
+  let assert Some(ast) = parsie.generate(spec).ast
+  assert string.contains(ast, "class Empty is ValueNode {}")
+}

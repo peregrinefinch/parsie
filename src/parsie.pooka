@@ -1,0 +1,1650 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//// Turn a checked grammar into parser source and its companion specification.
+module parsie
+
+import parsie/ast_schema
+import parsie/simple
+import tome.{Toml, TString, TTable, TArray}
+import pooka/dict
+import pooka/int
+import pooka/list
+import pooka/option
+import pooka/string
+
+class Grammar(
+  module_name: String,
+  output: String,
+  tokens: String,
+  start: String,
+  imports: List(String),
+  helpers: List(String),
+  token_type: String,
+  result_type: String,
+  returns: dict.Dict(String, String),
+  building: Bool,
+  rules: List(Rule),
+  ast: Option(ast_schema.Schema),
+  simple: Bool,
+  lexer: Option(String),
+  typed: Bool
+)
+
+class Rule(
+  name: String,
+  alternatives: List(List(String)),
+  note: Option(String),
+  body: Option(String),
+  actions: List(String)
+)
+
+class _Group(
+  branches: List(List(String)),
+  remaining: List(String),
+  helpers: List(Rule),
+  next: Int
+)
+
+class _RuleCursor(
+  owner: String,
+  next: Int,
+  current: List(String),
+  branches: List(List(String)),
+  helpers: List(Rule)
+)
+
+class Generated(parser: String, specification: String, ast: Option(String))
+
+class Analysis(
+  firsts: dict.Dict(String, List(String)),
+  nullable: dict.Dict(String, Bool)
+)
+
+/// Read named rules and validate their lookahead before generating source.
+read(source: String) -> Result(Grammar, String) {
+  read_with_lexer(source, None)
+}
+
+/// Supply the Lexie module discovered by the CLI.
+read_with_lexer(source: String, discovered: Option(String)) -> Result(
+  Grammar,
+  String
+) {
+  let config = _config(source)?
+  let entries = _rules(config)?
+  match simple.enabled(config, entries) {
+    True -> _read_simple(config, entries, source, discovered)
+    False -> _read_explicit(config, entries, source)
+  }
+}
+
+_read_explicit(config: Toml, entries: List(#(String, Toml)), source: String) -> Result(
+  Grammar,
+  String
+) {
+  let module_name = _text(config, "module")?
+  let output = match _optional_text(config, "output")? {
+    Some(file) -> file
+    None -> "src/" + module_name + ".pooka"
+  }
+  let ast = ast_schema.read(config, module_name)?
+  let tokens = match _optional_text(config, "tokens")? {
+    Some(module_name) -> Ok(module_name)
+    None -> match ast {
+      Some(schema) -> Ok(schema.module_name)
+      None -> Error("Missing tokens.")
+    }
+  }?
+  let start = match _optional_text(config, "start")? {
+    Some(rule) -> Ok(rule)
+    None -> match entries {
+      [#(name, _), ..] -> Ok(name)
+      [] -> Error("Add at least one rule.")
+    }
+  }?
+  let token_type = match _optional_text(config, "token_type")? {
+    Some(text) -> text
+    None -> ""
+  }
+  let original_entries = entries
+  let #(entries, actions, returns, typed, helpers_rules) = _typed_rules(
+    config,
+    entries,
+    token_type
+  )?
+  let action_module = _optional_text(config, "actions_module")?
+  let action_imports = match action_module {
+    None -> Ok([])
+    Some(module_name) -> match _module_name(module_name) {
+      True -> Ok([module_name + " as actions"])
+      False -> Error("Use a valid module path for actions_module.")
+    }
+  }?
+  _check_output(module_name, output)?
+  match _module_name(module_name) && _module_name(tokens) && _name(start, False) {
+    False -> Error("Use valid module paths and a lower-case start rule name.")
+    True -> {
+      let imports = _strings(config, "imports")?
+      let imports = list.concat(imports, action_imports)
+      let imports = match ast {
+        Some(schema) -> list.unique([schema.module_name, ..imports])
+        None -> imports
+      }
+      let helpers = _strings(config, "helpers")?
+      let result_type = match _optional_text(config, "result_type")? {
+        Some(text) -> text
+        None -> returns.get_or(start, "")
+      }
+      let rules = list.concat(
+        _read_rules(entries, source, actions)?,
+        helpers_rules
+      )
+      let rules = match typed {
+        True -> list.map(rules, fn(rule) {
+          _typed_display(rule, original_entries)
+        })
+        False -> rules
+      }
+      _validate(rules, start)?
+      match actions != None {
+        True -> {
+          match token_type {
+            "" -> Error("Building parsers need a token_type.")
+            _ -> Ok(Nil)
+          }?
+          match result_type {
+            "" -> Error("Building parsers need a result_type.")
+            _ -> Ok(Nil)
+          }?
+          _validate_returns(rules, returns)?
+          Ok(Nil)
+        }
+        False -> Ok(Nil)
+      }?
+      Ok(
+        Grammar(
+          module_name,
+          output,
+          tokens,
+          start,
+          imports,
+          helpers,
+          token_type,
+          result_type,
+          returns,
+          actions != None,
+          rules,
+          ast,
+          False,
+          None,
+          typed
+        )
+      )
+    }
+  }
+}
+
+_typed_display(rule: Rule, entries: List(#(String, Toml))) -> Rule {
+  let body = match list.find(entries, fn(entry) { entry.0 == rule.name }) {
+    Some(#(_, source)) -> match tome.get(source, "branches") {
+      Some(TArray(branches)) -> Some(
+        string.join(
+          list.filter_map(branches, fn(branch) {
+            match branch {
+              TString(text) -> Some(text)
+              _ -> None
+            }
+          }),
+          " | "
+        )
+      )
+      _ -> rule.body
+    }
+    None -> rule.body
+  }
+  Rule(rule.name, rule.alternatives, rule.note, body, rule.actions)
+}
+
+_typed_rules(
+  config: Toml,
+  entries: List(#(String, Toml)),
+  token_type: String
+) -> Result(
+  #(
+    List(#(String, Toml)),
+    Option(List(#(String, List(String)))),
+    dict.Dict(String, String),
+    Bool,
+    List(Rule)
+  ),
+  String
+) {
+  let inline = list.any(entries, fn(entry) {
+    match entry.1 {
+      TTable(_) -> True
+      _ -> False
+    }
+  })
+  match inline {
+    False -> Ok(#(entries, _actions(config)?, _returns(config)?, False, []))
+    True -> {
+      match tome.get(config, "build") != None || tome.get(config, "returns") != None {
+        True -> Error(
+          "Use typed rules or separate [build] and [returns] tables."
+        )
+        False -> Ok(Nil)
+      }?
+      let lowered = list.try_map(entries, fn(entry) {
+        let #(name, value) = entry
+        match value {
+          TTable(_) -> {
+            let kind = _text(value, "returns")?
+            let #(pattern, actions, quantified) = match tome.get(
+              value,
+              "branches"
+            ) {
+              Some(TArray(branches)) -> {
+                let branches = _string_items(
+                  branches,
+                  "branches for " + name,
+                  []
+                )?
+                let branches = list.try_map(branches, fn(branch) {
+                  simple.capture_branch(name, branch)
+                })?
+                Ok(
+                  #(
+                    string.join(
+                      list.map(branches, fn(branch) { branch.0 }),
+                      " | "
+                    ),
+                    list.map(branches, fn(branch) { branch.1 }),
+                    list.flat_map(branches, fn(branch) { branch.2 })
+                  )
+                )
+              }
+              Some(_) -> Error("Rule " + name + " branches must be an array.")
+              None -> {
+                let pattern = match tome.get(value, "match") {
+                  Some(TString(pattern)) -> Ok(pattern)
+                  _ -> Error("Expected match for typed rule " + name + ".")
+                }?
+                let actions = match tome.get(value, "build") {
+                  Some(action) -> _action_list(action)
+                  None -> {
+                    let group = _group(
+                      _grammar_tokens(pattern),
+                      _RuleCursor(name, 0, [], [], []),
+                      False
+                    )?
+                    Ok(list.map(group.branches, fn(_) { "$0" }))
+                  }
+                }?
+                Ok(#(pattern, actions, []))
+              }
+            }?
+            Ok(#(name, pattern, kind, actions, quantified))
+          }
+          _ -> Error("Expected a typed descriptor for rule " + name + ".")
+        }
+      })?
+      let types = lowered |> list.map(fn(rule) { #(rule.0, rule.2) }) |> dict.from_list
+      let quantified = list.flat_map(lowered, fn(rule) { rule.4 }) |> list.unique
+      let helpers = simple.quantify(quantified, types, token_type)?
+      let types = list.fold(helpers, types, fn(types, item) {
+        types.insert(item.0.name, item.1)
+      })
+      let helpers = list.map(helpers, fn(item) {
+        let rule = item.0
+        Rule(rule.name, rule.branches, None, None, rule.actions)
+      })
+      Ok(#(
+        list.map(lowered, fn(rule) { #(rule.0, TString(rule.1)) }),
+        Some(list.map(lowered, fn(rule) { #(rule.0, rule.3) })),
+        types,
+        True,
+        helpers
+      ))
+    }
+  }
+}
+
+_read_simple(
+  config: Toml,
+  entries: List(#(String, Toml)),
+  source: String,
+  discovered: Option(String)
+) -> Result(
+  Grammar,
+  String
+) {
+  let module_name = match _optional_text(config, "module")? {
+    Some(name) -> name
+    None -> "parser/parser"
+  }
+  let output = match _optional_text(config, "output")? {
+    Some(file) -> file
+    None -> "src/" + module_name + ".pooka"
+  }
+  let lexer = match _optional_text(config, "lexer")? {
+    Some(module_name) -> Some(module_name)
+    None -> discovered
+  }
+  let lexer_imports = match lexer {
+    Some(module_name) -> match module_name == "" || _module_name(module_name) {
+      True -> Ok(
+        [
+          _lexer_path(module_name, "lexer") + " as lexie_lexer",
+          _lexer_path(module_name, "token") + " as lexie_token"
+        ]
+      )
+      False -> Error("Use a valid Lexie module path.")
+    }
+    None -> Ok([])
+  }?
+  let start = match _optional_text(config, "start")? {
+    Some(start) -> Ok(start)
+    None -> match entries {
+      [#(name, _), ..] -> Ok(name)
+      [] -> Error("Add at least one rule.")
+    }
+  }?
+  _check_output(module_name, output)?
+  let assert [leaf, ..parent] = list.reverse(string.split(module_name, "/"))
+  match _module_name(module_name) && leaf != "ast" {
+    False -> Error("Choose a valid parser module path other than ast.")
+    True -> {
+      let ast_module = string.join(list.reverse(["ast", ..parent]), "/")
+      let lowered = simple.lower(entries, ast_module)?
+      let rules = list.map(lowered.rules, fn(rule) {
+        let body = match list.find(entries, fn(entry) { entry.0 == rule.name }) {
+          Some(#(_, TString(text))) -> Some(text)
+          Some(#(_, TArray(items))) -> Some(
+            string.join(
+              list.filter_map(items, fn(item) {
+                match item {
+                  TString(text) -> Some(text)
+                  _ -> None
+                }
+              }),
+              " | "
+            )
+          )
+          _ -> None
+        }
+        Rule(
+          rule.name,
+          rule.branches,
+          _note(source, rule.name),
+          body,
+          rule.actions
+        )
+      })
+      _validate(rules, start)?
+      let assert Some(result) = lowered.types.get(start)
+      Ok(Grammar(
+        module_name,
+        output,
+        ast_module,
+        start,
+        [ast_module, "pooka/list", ..lexer_imports],
+        [],
+        "ast.Token",
+        result,
+        lowered.types,
+        True,
+        rules,
+        Some(lowered.ast),
+        True,
+        lexer,
+        False
+      ))
+    }
+  }
+}
+
+_lexer_path(module_name: String, leaf: String) -> String {
+  match module_name {
+    "" -> leaf
+    _ -> module_name + "/" + leaf
+  }
+}
+
+_rules(config: Toml) -> Result(List(#(String, Toml)), String) {
+  match tome.get(config, "rules") {
+    Some(value) -> match value {
+      TTable(entries) -> Ok(entries)
+      _ -> Error("Expected a [rules] table.")
+    }
+    None -> Error("Expected a [rules] table.")
+  }
+}
+
+_read_rules(
+  entries: List(#(String, Toml)),
+  source: String,
+  actions: Option(List(#(String, List(String))))
+) -> Result(List(Rule), String) {
+  match entries {
+    [] -> Ok([])
+    [#(name, value), ..rest] -> {
+      let rule = match #(_name(name, False), value) {
+        #(True, TString(body)) -> {
+          let group = _group(
+            _grammar_tokens(body),
+            _RuleCursor(name, 0, [], [], []),
+            False
+          )?
+          let chosen = _rule_actions(actions, name, list.length(group.branches))?
+          Ok(
+            [
+              Rule(
+                name,
+                group.branches,
+                _note(source, name),
+                Some(body),
+                chosen
+              ),
+              ..group.helpers
+            ]
+          )
+        }
+        _ -> Error(
+          "Expected a string rule with a lower-case name: " + name + "."
+        )
+      }?
+      let remaining = _read_rules(rest, source, actions)?
+      Ok(list.concat(rule, remaining))
+    }
+  }
+}
+
+_find(rules: List(Rule), name: String) -> Result(Rule, String) {
+  match list.find(rules, fn(rule) { rule.name == name }) {
+    Some(rule) -> Ok(rule)
+    None -> Error("Unknown rule: " + name + ".")
+  }
+}
+
+_validate(rules: List(Rule), start: String) -> Result(Nil, String) {
+  let _ = _find(rules, start)?
+  _validate_symbols(rules)?
+  let analysis = _analyse(rules)?
+  _validate_empty_alternatives(rules, analysis)?
+  _validate_alternatives(rules, analysis)
+}
+
+_validate_symbols(rules: List(Rule)) -> Result(Nil, String) {
+  list.fold(rules, Ok(Nil), fn(status, rule) {
+    status?
+    let symbols = list.flat_map(rule.alternatives, fn(branch) { branch })
+    list.fold(symbols, Ok(Nil), fn(status, symbol) {
+      status?
+      match _name(symbol, True) {
+        True -> Ok(Nil)
+        False -> {
+          let _ = _find(rules, symbol)?
+          Ok(Nil)
+        }
+      }
+    })
+  })
+}
+
+_analyse(rules: List(Rule)) -> Result(Analysis, String) {
+  let nullable = _nullable_fixed(rules, dict.empty())
+  let firsts = _first_fixed(rules, nullable, _seed_firsts(rules))
+  list.fold(rules, Ok(Nil), fn(status, rule) {
+    status?
+    _check_rule_head(rule, rules, nullable, [rule.name], [])
+  })?
+  Ok(Analysis(firsts, nullable))
+}
+
+_nullable_fixed(rules: List(Rule), known: dict.Dict(String, Bool)) -> dict.Dict(
+  String,
+  Bool
+) {
+  let #(updated, changed) = list.fold(rules, #(known, False), fn(state, rule) {
+    let #(map, changed) = state
+    match map.get(rule.name) {
+      Some(True) -> #(map, changed)
+      _ -> {
+        let value = list.any(rule.alternatives, fn(branch) {
+          _map_nullable_branch(branch, map)
+        })
+        #(map.insert(rule.name, value), changed || value)
+      }
+    }
+  })
+  match changed {
+    True -> _nullable_fixed(rules, updated)
+    False -> updated
+  }
+}
+
+_map_nullable_branch(branch: List(String), nullable: dict.Dict(String, Bool)) -> Bool {
+  match branch {
+    [] -> True
+    [symbol, ..rest] -> _map_nullable_symbol(symbol, nullable) &&
+    _map_nullable_branch(rest, nullable)
+  }
+}
+
+_map_nullable_symbol(symbol: String, nullable: dict.Dict(String, Bool)) -> Bool {
+  match _name(symbol, True) {
+    True -> False
+    False -> nullable.get_or(symbol, False)
+  }
+}
+
+_seed_firsts(rules: List(Rule)) -> dict.Dict(String, List(String)) {
+  list.fold(rules, dict.empty(), fn(map, rule) {
+    map.insert(rule.name, [])
+  })
+}
+
+_first_fixed(
+  rules: List(Rule),
+  nullable: dict.Dict(String, Bool),
+  firsts: dict.Dict(String, List(String))
+) -> dict.Dict(String, List(String)) {
+  let #(updated, changed) = list.fold(rules, #(firsts, False), fn(state, rule) {
+    let #(map, changed) = state
+    let value = _firsts_of_branches(rule.alternatives, nullable, map)
+    match value == map.get_or(rule.name, []) {
+      True -> #(map, changed)
+      False -> #(map.insert(rule.name, value), True)
+    }
+  })
+  match changed {
+    True -> _first_fixed(rules, nullable, updated)
+    False -> updated
+  }
+}
+
+_firsts_of_branches(
+  branches: List(List(String)),
+  nullable: dict.Dict(String, Bool),
+  firsts: dict.Dict(String, List(String))
+) -> List(String) {
+  list.unique(
+    list.flat_map(branches, fn(branch) {
+      _firsts_of_branch(branch, nullable, firsts)
+    })
+  )
+}
+
+_firsts_of_branch(
+  branch: List(String),
+  nullable: dict.Dict(String, Bool),
+  firsts: dict.Dict(String, List(String))
+) -> List(String) {
+  match branch {
+    [] -> []
+    [symbol, ..rest] -> {
+      let head = match _name(symbol, True) {
+        True -> [symbol]
+        False -> firsts.get_or(symbol, [])
+      }
+      match _map_nullable_symbol(symbol, nullable) {
+        True -> list.unique(
+          list.concat(head, _firsts_of_branch(rest, nullable, firsts))
+        )
+        False -> head
+      }
+    }
+  }
+}
+
+_check_rule_head(
+  rule: Rule,
+  rules: List(Rule),
+  nullable: dict.Dict(String, Bool),
+  active: List(String),
+  seen: List(String)
+) -> Result(Nil, String) {
+  list.fold(rule.alternatives, Ok(Nil), fn(status, branch) {
+    status?
+    _check_branch_head(branch, rules, nullable, active, seen)
+  })
+}
+
+_check_branch_head(
+  branch: List(String),
+  rules: List(Rule),
+  nullable: dict.Dict(String, Bool),
+  active: List(String),
+  seen: List(String)
+) -> Result(Nil, String) {
+  match branch {
+    [] -> Ok(Nil)
+    [symbol, ..rest] -> match _name(symbol, True) {
+      True -> Ok(Nil)
+      False -> match list.contains(active, symbol) {
+        True ->
+        Error(
+          "Left recursion: " + string.join(
+            list.reverse([symbol, ..active]),
+            " -> "
+          ) + "."
+        )
+        False -> {
+          match list.contains(seen, symbol) {
+            True -> Ok(Nil)
+            False -> {
+              let rule = _find(rules, symbol)?
+              _check_rule_head(
+                rule,
+                rules,
+                nullable,
+                [symbol, ..active],
+                [symbol, ..seen]
+              )
+            }
+          }?
+          match _map_nullable_symbol(symbol, nullable) {
+            True -> _check_branch_head(rest, rules, nullable, active, seen)
+            False -> Ok(Nil)
+          }
+        }
+      }
+    }
+  }
+}
+
+_validate_empty_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
+  Nil,
+  String
+) {
+  list.fold(rules, Ok(Nil), fn(status, rule) {
+    status?
+    let count = list.fold(rule.alternatives, 0, fn(count, branch) {
+      match _map_nullable_branch(branch, analysis.nullable) {
+        True -> count + 1
+        False -> count
+      }
+    })
+    match count > 1 {
+      True -> Error(
+        "Rule " + rule.name + " has more than one empty alternative."
+      )
+      False -> Ok(Nil)
+    }
+  })
+}
+
+// A conflicting first token can be resolved by inspecting one more token
+// when each branch starts with that explicit token and has a nonempty tail.
+_lookahead_kinds(rule: Rule, analysis: Analysis) -> List(String) {
+  let starts = list.flat_map(rule.alternatives, fn(branch) {
+    _branch_kinds(branch, analysis)
+  })
+  list.filter(list.unique(starts), fn(kind) {
+    list.length(list.filter(starts, fn(item) { item == kind })) > 1
+  })
+}
+
+_branch_kinds(branch: List(String), analysis: Analysis) -> List(String) {
+  _firsts_of_branch(branch, analysis.nullable, analysis.firsts)
+}
+
+_branch_keys(branch: List(String), lookahead: List(String), analysis: Analysis) -> List(
+  String
+) {
+  let kinds = _branch_kinds(branch, analysis)
+  match list.any(kinds, fn(kind) { list.contains(lookahead, kind) }) {
+    False -> kinds
+    True -> match branch {
+      [head, ..tail] if kinds == [head] -> match _map_nullable_branch(
+        tail,
+        analysis.nullable
+      ) {
+        True -> []
+        False -> list.map(_branch_kinds(tail, analysis), fn(kind) {
+          head + " " + kind
+        })
+      }
+      _ -> []
+    }
+  }
+}
+
+_validate_alternatives(rules: List(Rule), analysis: Analysis) -> Result(
+  Nil,
+  String
+) {
+  list.fold(rules, Ok(Nil), fn(status, rule) {
+    status?
+    let lookahead = _lookahead_kinds(rule, analysis)
+    let choices = list.map(rule.alternatives, fn(branch) {
+      _branch_keys(branch, lookahead, analysis)
+    })
+    let keys = list.flat_map(choices, fn(keys) { keys })
+    let missing = list.any(list.zip(rule.alternatives, choices), fn(pair) {
+      pair.1 == [] && _branch_kinds(pair.0, analysis) != []
+    })
+    match missing || list.length(keys) != list.length(list.unique(keys)) {
+      True -> Error(
+        "Alternatives in " + rule.name + " must start with different token kinds or have distinct second tokens after a shared literal prefix."
+      )
+      False -> Ok(Nil)
+    }
+  })
+}
+
+_dispatch(
+  rule: Rule,
+  lookahead: List(String),
+  analysis: Analysis,
+  tokens: String
+) -> String {
+  match lookahead {
+    [] -> "match kind(first) {"
+    _ -> {
+      let arms = list.map(lookahead, fn(head) {
+        let keys = list.flat_map(rule.alternatives, fn(branch) {
+          match branch {
+            [first, ..tail] if first == head -> _branch_kinds(tail, analysis)
+            _ -> []
+          }
+        })
+        let seconds = list.map(list.unique(keys), _quote) |> string.join(" | ")
+        _quote(head) + " -> match " + tokens +
+        " { [_, second, ..] -> { let second_kind = kind(second)\nmatch second_kind { " +
+        seconds + " -> " + _quote(head + " ") + " + second_kind _ -> " +
+        _quote(head + " ?") + " } } _ -> " + _quote(head + " ?") + " }"
+      })
+      "match match kind(first) { " + string.join(arms, "\n") + " _ -> kind(first) } {"
+    }
+  }
+}
+
+// Once a shared prefix matches, a failed prediction belongs to the token
+// after it. Keep the ordinary fallback for input outside that prefix.
+_lookahead_fallbacks(
+  rule: Rule,
+  lookahead: List(String),
+  analysis: Analysis,
+  tokens: String
+) -> List(String) {
+  list.map(lookahead, fn(head) {
+    let second = list.flat_map(rule.alternatives, fn(branch) {
+      match branch {
+        [first, ..tail] if first == head -> _branch_kinds(tail, analysis)
+        _ -> []
+      }
+    })
+    let expected = _quote(string.join(list.unique(second), " or "))
+    "      " + _quote(head + " ?") + " -> match " + tokens +
+    " { [_, second, ..] -> Error(ParseError(" + expected +
+    ", Some(kind(second)), span(second))) _ -> Error(ParseError(" +
+    expected + ", None, None)) }"
+  })
+}
+
+_grammar_tokens(value: String) -> List(String) {
+  value
+  |> string.replace("(", " ( ")
+  |> string.replace(")", " ) ")
+  |> string.replace("|", " | ")
+  |> string.replace("\t", " ")
+  |> string.replace("\n", " ")
+  |> string.replace("\r", " ")
+  |> string.split(" ")
+  |> list.filter(fn(part) { part != "" })
+}
+
+// Groups become private rules so their choices are checked at the point
+// where the group begins, after the enclosing rule has consumed its prefix.
+_group(parts: List(String), cursor: _RuleCursor, nested: Bool) -> Result(
+  _Group,
+  String
+) {
+  match parts {
+    [] -> match nested {
+      True -> Error("Unclosed group in " + cursor.owner + ".")
+      False -> _finish_group(cursor, [])
+    }
+    [")", ..rest] -> match nested {
+      True -> _finish_group(cursor, rest)
+      False -> Error("Unexpected closing parenthesis in " + cursor.owner + ".")
+    }
+    ["|", ..rest] -> {
+      let branches = _finish_branch(cursor)?
+      _group(
+        rest,
+        _RuleCursor(cursor.owner, cursor.next, [], branches, cursor.helpers),
+        nested
+      )
+    }
+    ["(", ..rest] -> {
+      let helper_name = "_group_" + cursor.owner + "_" + int.to_string(
+        cursor.next
+      )
+      let inner = _group(
+        rest,
+        _RuleCursor(cursor.owner, cursor.next + 1, [], [], []),
+        True
+      )?
+      let helper = Rule(helper_name, inner.branches, None, None, [])
+      let helpers = list.concat(cursor.helpers, [helper, ..inner.helpers])
+      _group(
+        inner.remaining,
+        _RuleCursor(
+          cursor.owner,
+          inner.next,
+          [helper_name, ..cursor.current],
+          cursor.branches,
+          helpers
+        ),
+        nested
+      )
+    }
+    [symbol, ..rest] -> match _name(symbol, True) || _name(symbol, False) {
+      True ->
+      _group(
+        rest,
+        _RuleCursor(
+          cursor.owner,
+          cursor.next,
+          [symbol, ..cursor.current],
+          cursor.branches,
+          cursor.helpers
+        ),
+        nested
+      )
+      False -> Error(
+        "Unsupported grammar symbol " + symbol + " in " + cursor.owner + "."
+      )
+    }
+  }
+}
+
+_finish_branch(cursor: _RuleCursor) -> Result(List(List(String)), String) {
+  match #(cursor.current, cursor.branches) {
+    #([], []) -> Ok([[]])
+    #([], _) -> Ok(cursor.branches)
+    #(current, branches) -> Ok([list.reverse(current), ..branches])
+  }
+}
+
+_finish_group(cursor: _RuleCursor, remaining: List(String)) -> Result(
+  _Group,
+  String
+) {
+  let branches = _finish_branch(cursor)?
+  Ok(_Group(list.reverse(branches), remaining, cursor.helpers, cursor.next))
+}
+
+_config(source: String) -> Result(Toml, String) {
+  match tome.parse(source) {
+    Ok(value) -> Ok(value)
+    Error(error) -> Error(error.message)
+  }
+}
+
+_text(config: Toml, key: String) -> Result(String, String) {
+  match tome.get(config, key) {
+    Some(value) -> match value {
+      TString(text) -> match text {
+        "" -> Error("Expected a non-empty string for " + key + ".")
+        _ -> Ok(text)
+      }
+      _ -> Error("Expected a string for " + key + ".")
+    }
+    None -> Error("Missing " + key + ".")
+  }
+}
+
+_optional_text(config: Toml, key: String) -> Result(Option(String), String) {
+  match tome.get(config, key) {
+    None -> Ok(None)
+    Some(value) -> match value {
+      TString(text) -> match text {
+        "" -> Error("Expected a non-empty string for " + key + ".")
+        _ -> Ok(Some(text))
+      }
+      _ -> Error("Expected a string for " + key + ".")
+    }
+  }
+}
+
+_strings(config: Toml, key: String) -> Result(List(String), String) {
+  match tome.get(config, key) {
+    None -> Ok([])
+    Some(value) -> match value {
+      TArray(items) -> _string_items(items, key, [])
+      _ -> Error("Expected an array of strings for " + key + ".")
+    }
+  }
+}
+
+_string_items(items: List(Toml), key: String, found: List(String)) -> Result(
+  List(String),
+  String
+) {
+  match items {
+    [] -> Ok(list.reverse(found))
+    [TString(text), ..rest] -> _string_items(rest, key, [text, ..found])
+    _ -> Error("Expected an array of strings for " + key + ".")
+  }
+}
+
+_actions(config: Toml) -> Result(Option(List(#(String, List(String)))), String) {
+  match tome.get(config, "build") {
+    None -> Ok(None)
+    Some(value) -> match value {
+      TTable(entries) -> {
+        let found = _action_entries(entries, [])?
+        Ok(Some(found))
+      }
+      _ -> Error("Expected a [build] table.")
+    }
+  }
+}
+
+_action_entries(
+  entries: List(#(String, Toml)),
+  found: List(#(String, List(String)))
+) -> Result(List(#(String, List(String))), String) {
+  match entries {
+    [] -> Ok(list.reverse(found))
+    [#(name, value), ..rest] -> {
+      let next = match #(_name(name, False), _action_list(value)) {
+        #(True, Ok(actions)) -> match list.length(actions) == 0 {
+          True -> Error("Build actions cannot be empty for " + name + ".")
+          False -> Ok([#(name, actions), ..found])
+        }
+        #(True, Error(message)) -> Error(message + " for " + name + ".")
+        #(False, _) -> Error(
+          "Expected a lower-case rule name in [build]: " + name + "."
+        )
+      }?
+      _action_entries(rest, next)
+    }
+  }
+}
+
+_action_list(value: Toml) -> Result(List(String), String) {
+  match value {
+    TString(text) -> Ok([text])
+    TArray(items) -> _string_items(items, "build", [])
+    _ -> Error("Expected a string or an array of strings")
+  }
+}
+
+_returns(config: Toml) -> Result(dict.Dict(String, String), String) {
+  match tome.get(config, "returns") {
+    None -> Ok(dict.empty())
+    Some(value) -> match value {
+      TTable(entries) -> _return_entries(entries, dict.empty())
+      _ -> Error("Expected a [returns] table.")
+    }
+  }
+}
+
+_return_entries(
+  entries: List(#(String, Toml)),
+  found: dict.Dict(String, String)
+) -> Result(dict.Dict(String, String), String) {
+  match entries {
+    [] -> Ok(found)
+    [#(name, value), ..rest] -> match #(_name(name, False), value) {
+      #(True, TString(text)) -> match text {
+        "" -> Error("Expected a non-empty return type for " + name + ".")
+        _ -> _return_entries(rest, found.insert(name, text))
+      }
+      #(True, _) -> Error("Expected a string return type for " + name + ".")
+      #(False, _) -> Error(
+        "Expected a lower-case rule name in [returns]: " + name + "."
+      )
+    }
+  }
+}
+
+_validate_returns(
+  rules: List(Rule),
+  returns: dict.Dict(String, String)
+) -> Result(Nil, String) {
+  list.fold(rules, Ok(Nil), fn(status, rule) {
+    status?
+    match returns.get(rule.name) {
+      None -> Error("Missing return type for rule " + rule.name + ".")
+      Some(_) -> Ok(Nil)
+    }
+  })
+}
+
+_rule_actions(
+  actions: Option(List(#(String, List(String)))),
+  name: String,
+  expected: Int
+) -> Result(List(String), String) {
+  match actions {
+    None -> Ok([])
+    Some(entries) -> match list.find(entries, fn(item) { item.0 == name }) {
+      None -> Ok([])
+      Some(#(_, actions)) -> match list.length(actions) == expected {
+        True -> Ok(actions)
+        False -> Error(
+          "Build actions for " + name + " must match its " + int.to_string(
+            expected
+          ) + " alternatives."
+        )
+      }
+    }
+  }
+}
+
+_check_output(module_name: String, output: String) -> Result(Nil, String) {
+  match output == "src/" + module_name + ".pooka" {
+    True -> Ok(Nil)
+    False -> Error("Output must match the module path under src/.")
+  }
+}
+
+_module_name(value: String) -> Bool {
+  list.all(string.split(value, "/"), fn(segment) { _name(segment, False) })
+}
+
+_name(value: String, upper: Bool) -> Bool {
+  match string.to_list(value) {
+    [first, ..rest] -> {
+      let initial = match upper {
+        True -> first >= 65 && first <= 90
+        False -> first >= 97 && first <= 122
+      }
+      initial && list.all(rest, fn(c) {
+        c == 95 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (
+          c >= 97 && c <= 122
+        )
+      })
+    }
+    [] -> False
+  }
+}
+
+_note(source: String, rule: String) -> Option(String) {
+  let lines = string.split(source, "\n")
+  let state = list.fold(lines, #(False, None), fn(state, line) {
+    let #(in_rules, note) = state
+    let trimmed = string.trim(line)
+    match string.starts_with(trimmed, "[") {
+      True -> #(trimmed == "[rules]", note)
+      False -> match #(in_rules, string.split_once(line, "=")) {
+        #(True, Some(#(key, body))) ->
+        match string.trim(key) == rule {
+          True -> match string.split_once(body, "#") {
+            Some(#(_, comment)) -> #(True, Some(string.trim(comment)))
+            None -> state
+          }
+          False -> state
+        }
+        _ -> state
+      }
+    }
+  })
+  state.1
+}
+
+/// Generate self-contained source. Clients supply token kind and span readers.
+///
+/// A grammar with a `[build]` table emits a value-producing parser. Without
+/// one, it emits the original token-stream recogniser.
+generate(grammar: Grammar) -> Generated {
+  let assert Ok(analysis) = _analyse(grammar.rules)
+  match grammar.building {
+    True -> _generate_building(grammar, analysis)
+    False -> _generate_tokens(grammar)
+  }
+}
+
+_generate_building(grammar: Grammar, analysis: Analysis) -> Generated {
+  let assert Some(header) = list.last(string.split(grammar.module_name, "/"))
+  let imports = list.map(grammar.imports, fn(path) { "import " + path })
+  let import_lines = match imports == [] {
+    True -> []
+    False -> list.concat(imports, [""])
+  }
+  let helpers = match grammar.helpers == [] {
+    True -> []
+    False -> list.concat(grammar.helpers, [""])
+  }
+  let token = grammar.token_type
+  let tokens_type = "List(" + token + ")"
+  let kind_type = "fn(" + token + ") -> String"
+  let span_type = "fn(" + token + ") -> Option(#(Int, Int))"
+  let entry = match grammar.simple {
+    True -> [
+      "parse(tokens: List(ast.Token)) -> Result(" + grammar.result_type + ", ParseError) {",
+      "  _parse(tokens, fn(token) { token.kind }, fn(token) { token.span })",
+      "}",
+      "",
+      "parse_with(tokens: List(t), to_token: fn(t) -> ast.Token) -> Result(" + grammar.result_type + ", ParseError) {",
+      "  parse(list.map(tokens, to_token))",
+      "}",
+      ""
+    ]
+    False -> []
+  }
+  let lexie_entry = match grammar.lexer {
+    Some(_) -> [
+      "parse_source(source: String) -> Result(" + grammar.result_type + ", ParseError) {",
+      "  parse_lexemes(lexie_lexer.lex_with_locations(source))",
+      "}",
+      "",
+      "parse_lexemes(lexemes: List(lexie_token.Lexeme)) -> Result(" + grammar.result_type + ", ParseError) {",
+      "  parse(_lexemes(lexemes, []))",
+      "}",
+      "",
+      "_lexemes(lexemes: List(lexie_token.Lexeme), tokens: List(ast.Token)) -> List(ast.Token) {",
+      "  match lexemes {",
+      "    [] -> list.reverse(tokens)",
+      "    [first, ..rest] -> match first.token {",
+      "      lexie_token.End() -> _lexemes(rest, tokens)",
+      "      value -> {",
+      "        let #(kind, text) = lexie_token.describe(value)",
+      "        let span = Some(#(first.span.start.byte_offset, first.span.end.byte_offset))",
+      "        _lexemes(rest, [ast.Token(kind, text, span), ..tokens])",
+      "      }",
+      "    }",
+      "  }",
+      "}",
+      ""
+    ]
+    None -> []
+  }
+  let entry_name = match grammar.simple {
+    True -> "_parse"
+    False -> "parse"
+  }
+  let parser = string.join(
+    list.concat(
+      list.concat(
+        [
+          "// Generated by Parsie.",
+          "// SPDX-License-Identifier: Apache-2.0",
+          "module " + header,
+          ""
+        ],
+        list.concat(
+          import_lines,
+          [
+            "class ParseError(expected: String, found: Option(String), span: Option(#(Int, Int)))",
+            "",
+            entry_name + "(tokens: " + tokens_type + ", kind: " + kind_type + ", span: " + span_type + ") -> Result(" + grammar.result_type + ", ParseError) {",
+            "  let #(remaining, built) = _rule_" + grammar.start + "(tokens, kind, span)?",
+            "  match remaining {",
+            "    [] -> Ok(built)",
+            "    [extra, ..] -> Error(ParseError(\"end of input\", Some(kind(extra)), span(extra)))",
+            "  }",
+            "}",
+            "",
+            "_take(wanted: String, tokens: " + tokens_type + ", kind: " + kind_type + ", span: " + span_type + ") -> Result(#(" + tokens_type + ", " + token + "), ParseError) {",
+            "  match tokens {",
+            "    [] -> Error(ParseError(wanted, None, None))",
+            "    [first, ..rest] -> match kind(first) == wanted {",
+            "      True -> Ok(#(rest, first))",
+            "      False -> Error(ParseError(wanted, Some(kind(first)), span(first)))",
+            "    }",
+            "  }",
+            "}",
+            ""
+          ]
+        )
+      ),
+      list.concat(
+        list.concat(list.concat(entry, lexie_entry), helpers),
+        list.map(
+          list.filter(grammar.rules, fn(rule) {
+            match rule.body {
+              Some("") -> grammar.typed || _epsilon_rule_used(
+                rule.name,
+                grammar.rules,
+                analysis
+              )
+              _ -> True
+            }
+          }),
+          fn(rule) { _emit_value_rule(rule, grammar, analysis) }
+        )
+      )
+    ),
+    "\n"
+  )
+  let mode = "\n- Result: constructed values"
+  let specification = "<!-- Generated by Parsie. -->\n\n# Grammar specification\n\n"
+    + "- Parser module: `" + grammar.module_name + "`\n"
+    + "- Token module: `" + grammar.tokens + "`\n"
+    + "- Entry rule: `" + grammar.start + "`\n"
+    + "- Input policy: consume the entire input"
+    + mode
+    + "\n\n## Rules\n\n"
+    + string.join(
+    list.filter_map(grammar.rules, fn(rule) {
+      match rule.body {
+        None -> None
+        Some(body) -> {
+          let note = match rule.note {
+            Some(comment) -> "\n\n  " + comment
+            None -> ""
+          }
+          Some("- `" + rule.name + " = " + body + "`" + note)
+        }
+      }
+    }),
+    "\n"
+  )
+    + "\n"
+  Generated(parser, specification, option.map(grammar.ast, ast_schema.render))
+}
+
+_epsilon_rule_used(
+  name: String,
+  rules: List(Rule),
+  analysis: Analysis
+) -> Bool {
+  list.any(rules, fn(rule) {
+    list.any(rule.alternatives, fn(branch) {
+      !_map_nullable_branch(branch, analysis.nullable) &&
+      list.contains(branch, name)
+    })
+  })
+}
+
+_emit_value_rule(rule: Rule, grammar: Grammar, analysis: Analysis) -> String {
+  let token = grammar.token_type
+  let tokens_type = "List(" + token + ")"
+  let kind_type = "fn(" + token + ") -> String"
+  let span_type = "fn(" + token + ") -> Option(#(Int, Int))"
+  let value_type = grammar.returns.get_or(rule.name, "a")
+  let starts = _firsts_of_branches(
+    rule.alternatives,
+    analysis.nullable,
+    analysis.firsts
+  )
+  let expected = _quote(match starts == [] {
+    True -> "end of input"
+    False -> string.join(starts, " or ")
+  })
+  let lookahead = _lookahead_kinds(rule, analysis)
+  let indexed = _index_branches(rule, 0, [])
+  let branches = list.filter(indexed, fn(item) {
+    !_map_nullable_branch(item.0, analysis.nullable)
+  })
+  let nullable = _nullable_action(indexed, analysis)
+  let eof = match nullable {
+    Some(#(branch, action, rendered)) -> list.concat(
+      ["    [] -> {"],
+      list.concat(
+        _nullable_steps(grammar.simple || grammar.typed, branch, action),
+        ["      let built = " + rendered, "      Ok(#(tokens, built))", "    }"]
+      )
+    )
+    None -> ["    [] -> Error(ParseError(" + expected + ", None, None))"]
+  }
+  let fallback = match nullable {
+    Some(#(branch, action, rendered)) -> list.concat(
+      ["      _ -> {"],
+      list.concat(
+        _nullable_steps(grammar.simple || grammar.typed, branch, action),
+        [
+          "        let built = " + rendered,
+          "        Ok(#(tokens, built))",
+          "      }"
+        ]
+      )
+    )
+    None -> [
+      "      _ -> Error(ParseError(" + expected + ", Some(kind(first)), span(first)))"
+    ]
+  }
+  string.join(
+    list.concat(
+      list.concat(
+        [
+          "_rule_" + rule.name + "(tokens: " + tokens_type + ", kind: " + kind_type + ", span: " + span_type + ") -> Result(#(" + tokens_type + ", " + value_type + "), ParseError) {",
+          "  match tokens {"
+        ],
+        list.concat(
+          eof,
+          [
+            "    [first, ..] -> " + _dispatch(
+              rule,
+              lookahead,
+              analysis,
+              "tokens"
+            )
+          ]
+        )
+      ),
+      list.concat(
+        list.concat(
+          list.map(branches, fn(item) {
+            _emit_branch(item.0, item.1, item.2, analysis, lookahead)
+          }),
+          list.concat(
+            _lookahead_fallbacks(rule, lookahead, analysis, "tokens"),
+            fallback
+          )
+        ),
+        [
+          "    }",
+          "  }",
+          "}",
+          ""
+        ]
+      )
+    ),
+    "\n"
+  )
+}
+
+_index_branches(
+  rule: Rule,
+  index: Int,
+  found: List(#(List(String), String, String))
+) -> List(#(List(String), String, String)) {
+  match list.at(rule.alternatives, index) {
+    None -> list.reverse(found)
+    Some(branch) -> {
+      let action = _branch_action(rule, branch, index)
+      let rendered = _render_action(action, list.length(branch))
+      _index_branches(
+        rule,
+        index + 1,
+        [#(branch, action, rendered), ..found]
+      )
+    }
+  }
+}
+
+_branch_action(rule: Rule, branch: List(String), index: Int) -> String {
+  match list.at(rule.actions, index) {
+    Some(action) -> action
+    None -> _default_action(list.length(branch))
+  }
+}
+
+_default_action(count: Int) -> String {
+  match count {
+    0 -> "[]"
+    _ -> "[" + string.join(_action_names(count, 0, []), ", ") + "]"
+  }
+}
+
+_action_names(count: Int, index: Int, found: List(String)) -> List(String) {
+  match index == count {
+    True -> list.reverse(found)
+    False -> _action_names(
+      count,
+      index + 1,
+      ["v" + int.to_string(index), ..found]
+    )
+  }
+}
+
+// Replace references from right to left so earlier source offsets stay valid.
+_render_action(action: String, count: Int) -> String {
+  list.fold(_action_references(action), action, fn(text, reference) {
+    let #(offset, width, index) = reference
+    match index < count {
+      True -> string.slice(text, 0, offset) + "v" + int.to_string(index) +
+      string.drop_start(text, offset + width)
+      False -> text
+    }
+  })
+}
+
+_nullable_steps(simple: Bool, branch: List(String), action: String) -> List(
+  String
+) {
+  match simple {
+    True -> _step_lines(branch, 0, _action_indices(action))
+    False -> []
+  }
+}
+
+_nullable_action(
+  branches: List(#(List(String), String, String)),
+  analysis: Analysis
+) -> Option(#(List(String), String, String)) {
+  list.find(branches, fn(item) {
+    _map_nullable_branch(item.0, analysis.nullable)
+  })
+}
+
+_emit_branch(
+  branch: List(String),
+  action: String,
+  rendered: String,
+  analysis: Analysis,
+  lookahead: List(String)
+) -> String {
+  let firsts = _branch_keys(branch, lookahead, analysis)
+  let pattern = match firsts {
+    [] -> "_"
+    _ -> list.map(firsts, _quote) |> string.join(" | ")
+  }
+  let used = _action_indices(action)
+  string.join(
+    list.concat(
+      ["      " + pattern + " -> {"],
+      list.concat(
+        _step_lines(branch, 0, used),
+        [
+          "        let built = " + rendered,
+          "        Ok(#(tokens, built))",
+          "      }"
+        ]
+      )
+    ),
+    "\n"
+  )
+}
+
+_step_lines(
+  branch: List(String),
+  index: Int,
+  used: List(Int)
+) -> List(String) {
+  match list.at(branch, index) {
+    None -> []
+    Some(symbol) -> {
+      let name = match list.contains(used, index) {
+        True -> "v" + int.to_string(index)
+        False -> "_v" + int.to_string(index)
+      }
+      let operation = match _name(symbol, True) {
+        True -> "_take(" + _quote(symbol) + ", tokens, kind, span)"
+        False -> "_rule_" + symbol + "(tokens, kind, span)"
+      }
+      list.concat(
+        ["        let #(tokens, " + name + ") = " + operation + "?"],
+        _step_lines(branch, index + 1, used)
+      )
+    }
+  }
+}
+
+_action_indices(action: String) -> List(Int) {
+  list.map(_action_references(action), fn(reference) { reference.2 })
+}
+
+_action_references(action: String) -> List(#(Int, Int, Int)) {
+  _scan_action(string.to_list(action), False, 0, [])
+}
+
+_scan_action(
+  chars: List(Int),
+  quoted: Bool,
+  offset: Int,
+  found: List(#(Int, Int, Int))
+) -> List(#(Int, Int, Int)) {
+  match chars {
+    [] -> found
+    [92, _, ..rest] if quoted -> _scan_action(rest, True, offset + 2, found)
+    [34, ..rest] -> _scan_action(rest, !quoted, offset + 1, found)
+    [36, ..rest] if !quoted -> {
+      let #(number, remaining) = _digits(rest, 0, 0)
+      match number {
+        None -> _scan_action(rest, False, offset + 1, found)
+        Some(index) -> {
+          let width = 1 + list.length(rest) - list.length(remaining)
+          _scan_action(
+            remaining,
+            False,
+            offset + width,
+            [#(offset, width, index), ..found]
+          )
+        }
+      }
+    }
+    [_, ..rest] -> _scan_action(rest, quoted, offset + 1, found)
+  }
+}
+
+_digits(
+  chars: List(Int),
+  value: Int,
+  count: Int
+) -> #(Option(Int), List(Int)) {
+  match chars {
+    [code, ..rest] -> match code >= 48 && code <= 57 {
+      True -> _digits(rest, value * 10 + code - 48, count + 1)
+      False -> match count == 0 {
+        True -> #(None, chars)
+        False -> #(Some(value), chars)
+      }
+    }
+    [] -> match count == 0 {
+      True -> #(None, [])
+      False -> #(Some(value), [])
+    }
+  }
+}
+
+_generate_tokens(grammar: Grammar) -> Generated {
+  let assert Ok(analysis) = _analyse(grammar.rules)
+  let assert Some(header) = list.last(string.split(grammar.module_name, "/"))
+  let parser = string.join(
+    [
+      "// Generated by Parsie.",
+      "// SPDX-License-Identifier: Apache-2.0",
+      "module " + header,
+      "",
+      "class ParseError(expected: String, found: Option(String), span: Option(#(Int, Int)))",
+      "",
+      "parse(tokens: List(a), kind: fn(a) -> String, span: fn(a) -> Option(#(Int, Int))) -> Result(List(a), ParseError) {",
+      "  let #(remaining, matched) = _rule_" + grammar.start + "(#(tokens, []), kind, span)?",
+      "  match remaining {",
+      "    [] -> Ok(_reverse(matched, []))",
+      "    [extra, ..] -> Error(ParseError(\"end of input\", Some(kind(extra)), span(extra)))",
+      "  }",
+      "}",
+      "",
+      "_reverse(values: List(a), out: List(a)) -> List(a) {",
+      "  match values {",
+      "    [] -> out",
+      "    [value, ..rest] -> _reverse(rest, [value, ..out])",
+      "  }",
+      "}",
+      "",
+      "_take(wanted: String, " + _arguments() + " -> Result(#(List(a), List(a)), ParseError) {",
+      "  let #(tokens, matched) = state",
+      "  match tokens {",
+      "    [] -> Error(ParseError(wanted, None, None))",
+      "    [first, ..rest] -> match kind(first) == wanted {",
+      "      True -> Ok(#(rest, [first, ..matched]))",
+      "      False -> Error(ParseError(wanted, Some(kind(first)), span(first)))",
+      "    }",
+      "  }",
+      "}",
+      "",
+      ..list.map(grammar.rules, fn(rule) { _emit_rule(rule, analysis) })
+    ],
+    "\n"
+  )
+  let specification = "<!-- Generated by Parsie. -->\n\n# Grammar specification\n\n"
+    + "- Parser module: `" + grammar.module_name + "`\n"
+    + "- Token module: `" + grammar.tokens + "`\n"
+    + "- Entry rule: `" + grammar.start + "`\n"
+    + "- Input policy: consume the entire input\n\n"
+    + "## Rules\n\n"
+    + string.join(
+    list.filter_map(grammar.rules, fn(rule) {
+      match rule.body {
+        None -> None
+        Some(body) -> {
+          let note = match rule.note {
+            Some(comment) -> "\n\n  " + comment
+            None -> ""
+          }
+          Some("- `" + rule.name + " = " + body + "`" + note)
+        }
+      }
+    }),
+    "\n"
+  )
+    + "\n"
+  Generated(parser, specification, option.map(grammar.ast, ast_schema.render))
+}
+
+_arguments() -> String {
+  "state: #(List(a), List(a)), kind: fn(a) -> String, span: fn(a) -> Option(#(Int, Int)))"
+}
+
+_emit_rule(rule: Rule, analysis: Analysis) -> String {
+  let lookahead = _lookahead_kinds(rule, analysis)
+  let starts = _firsts_of_branches(
+    rule.alternatives,
+    analysis.nullable,
+    analysis.firsts
+  )
+  let expected = _quote(string.join(starts, " or "))
+  let branches = list.map(rule.alternatives, fn(branch) {
+    let kinds = _branch_keys(branch, lookahead, analysis)
+    let pattern = list.map(kinds, _quote) |> string.join(" | ")
+    let steps = list.map(branch, fn(symbol) {
+      let operation = match _name(symbol, True) {
+        True -> "_take(" + _quote(symbol) + ", state, kind, span)"
+        False -> "_rule_" + symbol + "(state, kind, span)"
+      }
+      "        let state = " + operation + "?"
+    })
+    string.join(
+      [
+        "      " + pattern + " -> {",
+        ..list.concat(steps, ["        Ok(state)", "      }"])
+      ],
+      "\n"
+    )
+  })
+  string.join(
+    [
+      "_rule_" + rule.name + "(" + _arguments() + " -> Result(#(List(a), List(a)), ParseError) {",
+      "  match state.0 {",
+      "    [] -> Error(ParseError(" + expected + ", None, None))",
+      "    [first, ..] -> " + _dispatch(rule, lookahead, analysis, "state.0"),
+      ..list.concat(
+        branches,
+        list.concat(
+          _lookahead_fallbacks(rule, lookahead, analysis, "state.0"),
+          [
+            "      _ -> Error(ParseError(" + expected + ", Some(kind(first)), span(first)))",
+            "    }",
+            "  }",
+            "}",
+            ""
+          ]
+        )
+      )
+    ],
+    "\n"
+  )
+}
+
+_quote(value: String) -> String {
+  "\"" + value + "\""
+}

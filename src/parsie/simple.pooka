@@ -1,0 +1,409 @@
+//// Translate capture rules into typed branches for the parser generator.
+module simple
+
+import parsie/ast_schema.{Node, Schema}
+import pooka/dict
+import pooka/int
+import pooka/list
+import pooka/string
+import tome.{Toml, TArray, TString}
+
+class Rule(name: String, branches: List(Branch))
+
+class Branch(symbols: List(String), captures: List(Capture), target: String)
+
+class Capture(name: String, symbol: String, index: Int)
+
+class Lowered(
+  rules: List(LoweredRule),
+  types: dict.Dict(String, String),
+  ast: Schema
+)
+
+class LoweredRule(
+  name: String,
+  branches: List(List(String)),
+  actions: List(String)
+)
+
+enabled(config: Toml, entries: List(#(String, Toml))) -> Bool {
+  match #(
+    tome.get(config, "build"),
+    tome.get(config, "returns"),
+    tome.get(config, "ast")
+  ) {
+    #(None, None, None) -> list.any(entries, fn(entry) {
+      match entry.1 {
+        TArray(_) -> True
+        TString(value) -> string.contains(value, "->")
+        _ -> False
+      }
+    })
+    _ -> False
+  }
+}
+
+lower(entries: List(#(String, Toml)), ast_module: String) -> Result(
+  Lowered,
+  String
+) {
+  let rules = list.try_map(entries, fn(entry) {
+    let #(name, source) = entry
+    match ast_schema.identifier(name, False) {
+      False -> Error("Invalid rule name: " + name)
+      True -> {
+        let alternatives = match source {
+          TString(text) -> Ok(string.split(text, "|"))
+          TArray(items) -> list.try_map(items, fn(item) {
+            match item {
+              TString(text) -> Ok(text)
+              _ -> Error("Alternatives must be strings in " + name + ".")
+            }
+          })
+          _ -> Error("Expected a rule or alternatives in " + name + ".")
+        }?
+        let branches = list.try_map(alternatives, fn(text) {
+          _branch(name, text)
+        })?
+        match branches {
+          [] -> Error("Rule " + name + " needs an alternative.")
+          _ -> Ok(Rule(name, branches))
+        }
+      }
+    }
+  })?
+  let types = list.try_map(rules, fn(rule) {
+    let kind = _type(rule, rules, [])?
+    Ok(#(rule.name, kind))
+  })? |> dict.from_list
+  let quantified = list.flat_map(rules, fn(rule) {
+    list.flat_map(rule.branches, fn(branch) { branch.symbols })
+  }) |> list.filter(fn(symbol) { _bare(symbol) != symbol }) |> list.unique
+  let helpers = quantify(quantified, types, "ast.Token")?
+  let nodes = list.try_map(rules, fn(rule) {
+    let names = _constructors(rule)
+    let parent = match names {
+      [_, _, ..] -> Some(_base(rule.name))
+      _ -> None
+    }
+    let variants = list.try_map(rule.branches, fn(branch) {
+      match ast_schema.identifier(branch.target, True) {
+        False -> Ok(None)
+        True -> {
+          let fields = list.try_map(branch.captures, fn(capture: Capture) {
+            let kind = _symbol_type(capture.symbol, types, "ast.Token")?
+            Ok(capture.name + ": " + string.replace(kind, "ast.", ""))
+          })?
+          Ok(Some(Node(branch.target, fields, parent)))
+        }
+      }
+    })? |> list.filter_map(fn(node) { node })
+    Ok(match parent {
+      Some(name) -> [Node(name, [], None), ..variants]
+      None -> variants
+    })
+  })? |> list.flatten |> list.unique
+  let token = Node(
+    "Token",
+    ["kind: String", "text: String", "span: Option(#(Int, Int))"],
+    None
+  )
+  let nodes = [token, ..nodes]
+  let _ = list.fold(nodes, Ok([]), fn(seen, node) {
+    let seen = seen?
+    match list.contains(seen, node.name) {
+      True -> Error("Conflicting AST definitions for " + node.name + ".")
+      False -> Ok([node.name, ..seen])
+    }
+  })?
+  let lowered = list.map(rules, fn(rule) {
+    LoweredRule(
+      rule.name,
+      list.map(rule.branches, fn(branch) {
+        list.map(branch.symbols, _reference)
+      }),
+      list.map(rule.branches, _action)
+    )
+  })
+  let types = list.fold(helpers, types, fn(types, item) {
+    types.insert(item.0.name, item.1)
+  })
+  Ok(
+    Lowered(
+      list.concat(lowered, list.map(helpers, fn(item) { item.0 })),
+      types,
+      Schema(ast_module, nodes)
+    )
+  )
+}
+
+/// Expand shared optional, repeated and separated captures into ordinary rules.
+quantify(
+  quantified: List(String),
+  types: dict.Dict(String, String),
+  token_type: String
+) -> Result(List(#(LoweredRule, String)), String) {
+  let helpers = list.try_map(quantified, fn(symbol) {
+    let name = _reference(symbol)
+    let bare = _bare(symbol)
+    let kind = _symbol_type(symbol, types, token_type)?
+    let expanded = match string.split_once(symbol, "%") {
+      Some(#(_, separator)) -> {
+        let tail = name + "_tail"
+        let first = match string.ends_with(separator, "*") {
+          True -> LoweredRule(name, [[bare, tail], []], ["[$0, ..$1]", "[]"])
+          False -> LoweredRule(name, [[bare, tail]], ["[$0, ..$1]"])
+        }
+        [
+          first,
+          LoweredRule(
+            tail,
+            [[_bare(separator), bare, tail], []],
+            ["[$1, ..$2]", "[]"]
+          )
+        ]
+      }
+      None -> match string.ends_with(symbol, "*") {
+        True -> [LoweredRule(name, [[bare, name], []], ["[$0, ..$1]", "[]"])]
+        False -> [LoweredRule(name, [[bare], []], ["Some($0)", "None"])]
+      }
+    }
+    Ok(list.map(expanded, fn(rule) { #(rule, kind) }))
+  })? |> list.flatten
+  let _ = list.fold(helpers, Ok(types), fn(status, item) {
+    let checked = status?
+    let name = item.0.name
+    match checked.get(name) {
+      Some(_) -> Error(
+        "Rule name " + name + " conflicts with a generated rule."
+      )
+      None -> Ok(checked.insert(name, item.1))
+    }
+  })?
+  Ok(helpers)
+}
+
+/// Use capture syntax in a typed rule with an explicit AST schema.
+capture_branch(rule: String, text: String) -> Result(
+  #(String, String, List(String)),
+  String
+) {
+  let branch = _branch(rule, text)?
+  let quantified = list.filter(branch.symbols, fn(symbol) {
+    _bare(symbol) != symbol
+  })
+  Ok(
+    #(
+      string.join(list.map(branch.symbols, _reference), " "),
+      _action(branch),
+      quantified
+    )
+  )
+}
+
+_branch(name: String, text: String) -> Result(Branch, String) {
+  let problem = "Rule " + name + " needs an alternative of the form symbols -> Node or symbols -> capture."
+  match string.split_once(text, "->") {
+    None -> Error(problem)
+    Some(#(left, right)) -> {
+      let target = string.trim(right)
+      let words = string.split(string.trim(left), " ") |> list.filter(fn(word) {
+        word != ""
+      })
+      let #(symbols, captures, _) = list.fold(
+        words,
+        Ok(#([], [], 0)),
+        fn(state, word) {
+          let #(symbols, captures, index) = state?
+          let #(symbol, captures) = match string.split_once(word, ":") {
+            None -> Ok(#(word, captures))
+            Some(#(label, symbol)) -> match ast_schema.identifier(label, False) && !list.any(
+              captures,
+              fn(capture: Capture) { capture.name == label }
+            ) {
+              True -> Ok(#(symbol, [Capture(label, symbol, index), ..captures]))
+              False -> Error(
+                "Invalid or duplicate capture " + label + " in rule " + name + "."
+              )
+            }
+          }?
+          match _valid_symbol(symbol) {
+            True -> Ok(#([symbol, ..symbols], captures, index + 1))
+            False -> Error(
+              "Invalid symbol " + symbol + " in rule " + name + "."
+            )
+          }
+        }
+      )?
+      match ast_schema.identifier(target, True) || list.any(
+        captures,
+        fn(capture: Capture) {
+          capture.name == target
+        }
+      ) {
+        True -> Ok(
+          Branch(list.reverse(symbols), list.reverse(captures), target)
+        )
+        False -> Error(problem)
+      }
+    }
+  }
+}
+
+_constructors(rule: Rule) -> List(String) {
+  list.filter_map(rule.branches, fn(branch) {
+    match ast_schema.identifier(branch.target, True) {
+      True -> Some(branch.target)
+      False -> None
+    }
+  }) |> list.unique
+}
+
+_base(name: String) -> String {
+  string.uppercase(string.slice(name, 0, 1)) + string.drop_start(name, 1) + "Node"
+}
+
+_type(rule: Rule, rules: List(Rule), active: List(String)) -> Result(
+  String,
+  String
+) {
+  let names = _constructors(rule)
+  let projects = list.any(rule.branches, fn(branch) {
+    !ast_schema.identifier(branch.target, True)
+  })
+  match #(names, projects) {
+    #([_, ..], True) -> Error(
+      "Rule " + rule.name + " mixes node construction and capture returns. Use a named node for each alternative or move the capture returns to another rule."
+    )
+    #([name], False) -> Ok("ast." + name)
+    #([_, _, ..], False) -> Ok("ast." + _base(rule.name))
+    _ -> {
+      match list.contains(active, rule.name) {
+        True -> Error(
+          "Cannot infer the recursive capture type of " + rule.name + ". Add a named node."
+        )
+        False -> {
+          let kinds = list.try_map(rule.branches, fn(branch) {
+            let assert Some(capture) = list.find(
+              branch.captures,
+              fn(capture: Capture) {
+                capture.name == branch.target
+              }
+            )
+            let symbol = _bare(capture.symbol)
+            let kind = match ast_schema.identifier(symbol, True) {
+              True -> Ok("ast.Token")
+              False -> match list.find(rules, fn(candidate) {
+                candidate.name == symbol
+              }) {
+                Some(other) -> _type(other, rules, [rule.name, ..active])
+                None -> Error("Unknown rule: " + symbol + ".")
+              }
+            }?
+            Ok(_quantify(capture.symbol, kind))
+          })? |> list.unique
+          match kinds {
+            [kind] -> Ok(kind)
+            _ -> Error(
+              "Capture returns in rule " + rule.name + " have different types. Give each alternative a node name."
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+_symbol_type(
+  symbol: String,
+  types: dict.Dict(String, String),
+  token_type: String
+) -> Result(
+  String,
+  String
+) {
+  let bare = _bare(symbol)
+  let kind = match ast_schema.identifier(bare, True) {
+    True -> Ok(token_type)
+    False -> match types.get(bare) {
+      Some(kind) -> Ok(kind)
+      None -> Error("Unknown rule: " + bare + ".")
+    }
+  }?
+  Ok(_quantify(symbol, kind))
+}
+
+_bare(symbol: String) -> String {
+  match string.split_once(symbol, "%") {
+    Some(#(item, _)) -> item
+    None -> match string.ends_with(symbol, "*") || string.ends_with(symbol, "?") {
+      True -> string.drop_end(symbol, 1)
+      False -> symbol
+    }
+  }
+}
+
+_reference(symbol: String) -> String {
+  match string.split_once(symbol, "%") {
+    Some(#(item, separator)) -> "parsie_separated_" + item + "_by_" + _bare(
+      separator
+    ) + match string.ends_with(separator, "*") {
+      True -> "_zero"
+      False -> ""
+    }
+    None -> match #(
+      string.ends_with(symbol, "*"),
+      string.ends_with(symbol, "?")
+    ) {
+      #(True, _) -> "parsie_repeat_" + _bare(symbol)
+      #(_, True) -> "parsie_optional_" + _bare(symbol)
+      _ -> symbol
+    }
+  }
+}
+
+_quantify(symbol: String, kind: String) -> String {
+  match #(
+    string.contains(symbol, "%") || string.ends_with(symbol, "*"),
+    string.ends_with(symbol, "?")
+  ) {
+    #(True, _) -> "List(" + kind + ")"
+    #(_, True) -> "Option(" + kind + ")"
+    _ -> kind
+  }
+}
+
+_valid_symbol(symbol: String) -> Bool {
+  let item = _bare(symbol)
+  let valid = ast_schema.identifier(item, True) || ast_schema.identifier(
+    item,
+    False
+  )
+  match string.split_once(symbol, "%") {
+    Some(#(_, separator)) -> valid && ast_schema.identifier(
+      _bare(separator),
+      True
+    ) && !string.ends_with(separator, "?")
+    None -> valid
+  }
+}
+
+_action(branch: Branch) -> String {
+  match ast_schema.identifier(branch.target, True) {
+    False -> {
+      let assert Some(capture) = list.find(
+        branch.captures,
+        fn(capture: Capture) {
+          capture.name == branch.target
+        }
+      )
+      "$" + int.to_string(capture.index)
+    }
+    True -> {
+      let arguments = list.map(branch.captures, fn(capture: Capture) {
+        "$" + int.to_string(capture.index)
+      })
+      "ast." + branch.target + "(" + string.join(arguments, ", ") + ")"
+    }
+  }
+}
