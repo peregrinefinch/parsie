@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/parsie.png" alt="Parsie reading a book of syntax trees above the letter tiles of her name" width="280" />
+</p>
+
 # parsie
 
 [![Package Version](https://img.shields.io/hexpm/v/parsie?style=for-the-badge&color=75618E)](https://hex.pm/packages/parsie)
